@@ -3,7 +3,8 @@
     "Copy this file, edit it, then run: rsrs-experiment build your_file.json",
     "The sampling target is a minimum: compatible cached rows are reused.",
     "Use GMRES mode 1 for an unpreconditioned-only run with no sampling or factorisation.",
-    "Dotted sweep keys modify nested values, for example rsrs.tol_ext_near."
+    "Dotted sweep keys modify nested values, for example rsrs.tol_ext_near.",
+    "For fixed rank with leaf_size=null, set geometry_class to square, surface, or volume."
   ],
   "_NUMBERED_OPTIONS": {
     "operator": {
@@ -18,6 +19,7 @@
     },
     "symmetry": {"0": "NoSymm", "1": "Symmetric", "2": "Hermitian"},
     "sampling.symmetry": {"0": "auto", "1": "symmetric", "2": "nonsymmetric"},
+    "sampling.test_distribution": {"0": "auto", "1": "gaussian", "2": "circular_complex_gaussian", "3": "sparse_jl", "4": "complex_sparse_jl", "5": "srht"},
     "gmres.mode": {"0": "none", "1": "unpreconditioned", "2": "preconditioned", "3": "both"},
     "fixed_rank_sampling_mode": {"0": "PerLevel", "1": "Constant"},
     "nonsymmetric_id_combination": {"0": "Sum", "1": "Concat"},
@@ -38,21 +40,30 @@
   "DEFAULTS": {
     "operator": 3,
     "operator_parameters": {"cells_per_axis": 8},
+    "geometry_class": null,
     "sampling_operator": null,
     "sampling_operator_parameters": null,
     "sample_cache": "results/sample_cache/my_case",
     "output": null,
+    "catalog": null,
     "sampling": {
       "target": 200,
+      "load_count": null,
       "save_samples": true,
       "workers": 4,
       "batch_size": 10,
       "seed": 0,
+      "test_distribution": 0,
+      "sparse_inverse_density": 8,
+      "generator_version": 2,
       "symmetry": 0,
+      "store_test_matrices": false,
       "validation": "sampled",
       "validation_workers": 4,
       "validation_batch_size": 10,
-      "validation_tolerance": 0.0005
+      "validation_tolerance": 0.0005,
+      "store_test_matrices": false,
+      "workspace": null
     },
     "rsrs": {
       "tol_id": 0.01,
@@ -86,10 +97,12 @@
       "error_seed": 1701,
       "spectral": {
         "enabled": true,
+        "method": "lanczos",
         "iterations": 10,
         "block_size": 2,
         "tolerance": 0.001,
-        "seed": 2701
+        "seed": 2701,
+        "log_every": 1
       },
       "historical_errors": {
         "application_samples": 10,

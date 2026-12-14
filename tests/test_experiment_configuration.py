@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from rsrs_experiments.configuration import compile_case, render_script, select_tests
+from rsrs_experiments.configuration import (
+    compile_case,
+    render_script,
+    resolve_leaf_size,
+    select_tests,
+)
 from rsrs_experiments.cli import main
 import rsrs_experiments.runner as runner
 
@@ -29,6 +34,59 @@ def test_numbered_options_compile_to_python_case():
     assert case["rsrs"]["symmetry"] == "NoSymm"
     assert case["diagnostics"]["gmres"]["mode"] == "both"
     assert case["sampling"]["target"] == 100
+    assert case["geometry_class"] == "square"
+    assert case["rsrs"]["tree"]["leaf_size"] == 50
+    assert case["output"] == (
+        "results/experiments/biegrid_complex_nonsymmetric/"
+        "complex__id-1e-2__ext-1e-16__Joint__NoSymm"
+    )
+
+
+@pytest.mark.parametrize(
+    ("geometry_class", "expected"),
+    (("square", 240), ("surface", 360), ("volume", 480)),
+)
+def test_fixed_rank_leaf_size_depends_on_geometry(geometry_class, expected):
+    assert resolve_leaf_size(None, tol_id=60, geometry_class=geometry_class) == expected
+
+
+def test_explicit_leaf_size_overrides_fixed_rank_policy():
+    assert resolve_leaf_size(123, tol_id=60, geometry_class="surface") == 123
+
+
+def test_adaptive_leaf_size_is_geometry_independent():
+    assert resolve_leaf_size(None, tol_id=1.0e-4) == 50
+
+
+def test_biegrid_fixed_rank_infers_square_geometry():
+    case = compile_case(base_case(rsrs={"tol_id": 60}), name="fixed-rank")
+    assert case["geometry_class"] == "square"
+    assert case["rsrs"]["tree"]["leaf_size"] == 240
+
+
+def test_mesh_fixed_rank_requires_geometry_or_explicit_leaf_size():
+    with pytest.raises(ValueError, match="geometry_class is required"):
+        compile_case(
+            base_case(
+                operator=5,
+                operator_parameters={"grid_path": "f16.msh"},
+                rsrs={"tol_id": 60},
+            ),
+            name="fixed-rank-surface",
+        )
+
+
+def test_mesh_fixed_rank_uses_surface_policy():
+    case = compile_case(
+        base_case(
+            operator=5,
+            operator_parameters={"grid_path": "f16.msh"},
+            geometry_class="surface",
+            rsrs={"tol_id": 60},
+        ),
+        name="fixed-rank-surface",
+    )
+    assert case["rsrs"]["tree"]["leaf_size"] == 360
 
 
 def test_native_thread_environment_is_preserved_in_case():
@@ -46,6 +104,25 @@ def test_native_thread_environment_is_preserved_in_case():
         "MKL_NUM_THREADS": 8,
         "OMP_NUM_THREADS": 4,
     }
+
+
+def test_rsrs_process_keeps_openmp_serial_for_rayon_workers():
+    process_environment = runner._process_environment_for_rsrs(
+        {
+            "OPENBLAS_NUM_THREADS": 64,
+            "OMP_NUM_THREADS": 64,
+            "NUMBA_NUM_THREADS": 64,
+            "RAYON_NUM_THREADS": 64,
+        },
+        {
+            "factorization_openmp_threads": 1,
+            "target_openmp_threads": 64,
+        },
+    )
+    assert process_environment["OPENBLAS_NUM_THREADS"] == "64"
+    assert process_environment["OMP_NUM_THREADS"] == "1"
+    assert process_environment["NUMBA_NUM_THREADS"] == "64"
+    assert process_environment["RAYON_NUM_THREADS"] == "64"
 
 
 def test_rendered_script_applies_native_threads_before_python_starts(tmp_path):
@@ -188,6 +265,11 @@ def test_bundle_sweep_and_dated_slurm_render(tmp_path):
     ]
     assert cases[0]["diagnostics"]["gmres"]["mode"] == "both"
     assert cases[1]["diagnostics"]["gmres"]["mode"] == "preconditioned"
+    assert cases[1]["diagnostics"]["gmres"]["reuse_unpreconditioned_from"] == str(
+        Path(cases[0]["output"]) / "solutions.h5"
+    )
+    assert cases[0]["output"].endswith("/2026-11-07")
+    assert "biegrid_complex_nonsymmetric" in cases[0]["output"]
     with pytest.raises(FileExistsError):
         render_script(
             definition,

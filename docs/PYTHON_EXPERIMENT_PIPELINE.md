@@ -32,7 +32,28 @@ rsrs-experiment sample \
   --output results/biegrid_samples
 ```
 
-Each sample row is generated from `SeedSequence([seed, family, global_row])`.
+New caches use the counter-based generator shared with Rust. Test rows are
+identified by the root seed, Y/Z family, global row and coordinate, so they are
+independent of worker count, batching, resumption and load order. Legacy
+`gaussian_seed_sequence` caches retain their original NumPy regeneration path.
+
+The `sampling.test_distribution` option accepts:
+
+- `auto`: real Gaussian for real operators and circular complex Gaussian for
+  complex operators;
+- `gaussian`;
+- `circular_complex_gaussian`, normalized so `E[|z|^2] = 1`;
+- `sparse_jl`;
+- `complex_sparse_jl`;
+- `srht`.
+
+For either sparse JL choice, `sampling.sparse_inverse_density = d` makes
+generator version 2 place exactly one nonzero in every complete `d`-row window
+for each coordinate, with scale `sqrt(d)` and hence unit second moment. The
+complex generator chooses one of the four phases `{1, i, -1, -i}`. Generator
+version 1 retains the historical independent Bernoulli recipe so existing
+caches remain reproducible. SRHT uses a padded power-of-two Hadamard transform
+and therefore supports at most that many distinct test rows.
 The sequence therefore does not depend on worker scheduling, and different
 workers cannot accidentally restart the same random stream. An interrupted run
 can reuse completed batches only when their configuration fingerprint matches.
@@ -82,10 +103,13 @@ The JSON case has two independent controls:
   are applied before Python starts and control native linear algebra and
   OpenMP-backed sampling/target operators.
 
-`execution.factorization_blas_threads` limits BLAS inside the Rayon-parallel
-factorization, and `execution.rsrs_apply_blas_threads` does the same inside
-RSRS factor and inverse applications (both default to one). Outside those
-scoped RSRS calls, Python target operators retain their requested native thread
+`execution.factorization_blas_threads` is retained for compatibility but is
+forced to one inside RSRS factorization. `execution.rsrs_apply_blas_threads`
+does the same inside RSRS factor and inverse applications (both default to one).
+Outside those scoped RSRS calls, Python target operators retain their requested native thread
 settings. Sampling uses process workers, so reserve approximately
 `sampling.workers` times the per-worker native thread count and avoid exceeding
 the CPUs allocated by the scheduler.
+Generator version 2 uses fixed occupancy per `d`-row window and supports
+regeneration at arbitrary global DOF indices. Existing version-1 cache recipes
+remain readable and reproduce their original Bernoulli sparse matrices.

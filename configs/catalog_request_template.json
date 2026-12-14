@@ -1,0 +1,37 @@
+{
+  "_help": [
+    "Copy this file, fill only the fields you care about, and leave the rest null.",
+    "Run: rsrs-experiment query my_request.json",
+    "output may be table, paths, or json."
+  ],
+  "catalog": "results/experiment_index.sqlite",
+  "output": "table",
+  "query": {
+    "formulation": null,
+    "name": null,
+    "status": "complete",
+    "kappa": null,
+    "tol_id": null,
+    "tol_ext_near": null,
+    "contains": null,
+    "limit": 50,
+    "parameters": {
+      "operator.parameters.grid": null,
+      "operator.parameters.expansion_order": null,
+      "operator.parameters.ncrit": null,
+      "operator.parameters.near_field_representation": null,
+      "operator.parameters.quadrature_order": null,
+      "sampling_operator.parameters.expansion_order": null,
+      "sampling_operator.parameters.ncrit": null,
+      "sampling_operator.parameters.near_field_representation": null,
+      "sampling_operator.parameters.quadrature_order": null,
+      "rsrs.fact_type": null,
+      "rsrs.symmetry": null,
+      "rsrs.max_tree_depth": null,
+      "rsrs.leaf_size": null,
+      "diagnostics.gmres.restart": null,
+      "diagnostics.gmres.rtol": null,
+      "diagnostics.spectral.method": null
+    }
+  }
+}

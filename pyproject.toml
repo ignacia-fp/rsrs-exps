@@ -10,14 +10,15 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26,<3",
     "scipy>=1.11,<2",
+    "h5py>=3.10,<4",
     "threadpoolctl>=3.5,<4",
     "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@python-sample-interface#subdirectory=python-native",
     "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@main",
 ]
 
 [project.optional-dependencies]
-plot = ["matplotlib>=3.8,<4"]
-legacy-cache = ["h5py>=3.10,<4"]
+plot = ["matplotlib>=3.8,<4", "meshio>=5.3,<6"]
+legacy-cache = []
 dev = ["pytest>=8,<10"]
 
 [project.scripts]

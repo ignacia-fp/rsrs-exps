@@ -68,8 +68,10 @@ execution. For example, `operator=3` selects the complex nonsymmetric BIEGrid,
 `Concat`. Run `rsrs-experiment options` for the complete current catalog.
 
 Ordinary numerical values—tolerances, mesh width, kappa, thread counts, and
-tree depth—remain explicit. `leaf_size=None` preserves the normal automatic
-leaf-size logic.
+tree depth—remain explicit. With `leaf_size=None`, adaptive ID uses 50 points
+per leaf. Fixed rank `k` uses `4*k`, `6*k`, or `8*k` for `geometry_class` equal
+to `square`, `surface`, or `volume`, respectively. An explicit positive
+`leaf_size` overrides this policy.
 
 ## GMRES modes
 
@@ -99,12 +101,21 @@ cannot be materialised densely:
 ```json
 "spectral": {
   "enabled": true,
+  "method": "lanczos",
   "iterations": 10,
   "block_size": 2,
   "tolerance": 0.001,
-  "seed": 2701
+  "seed": 2701,
+  "log_every": 1
 }
 ```
+
+`method` may be `"power"`, `"arnoldi"`, or `"lanczos"`. `iterations` is
+the maximum iteration budget and `tolerance` is the relative convergence
+tolerance; the default tolerance is `0.001`. `block_size` is used only by the
+power method. Arnoldi and Lanczos log their normal-operator application count
+every `log_every` applications and explicitly record whether ARPACK converged.
+Lanczos is the default because the normal operator `A* A` is Hermitian.
 
 The report includes `norm_a_2`, `norm_factor_error_2` (also recorded under the
 historical name `norm_apply_2`), `factor_relative_2`, `inverse_residual_2`
@@ -174,6 +185,34 @@ Set `sampling.save_samples` to `true` to retain a reusable cache. Set it to
 `false` to generate an isolated temporary cache for this factorisation only;
 the samples are removed after errors and solves finish. Ephemeral sampling
 does not require a `sample_cache` path.
+
+By default, new reusable caches store only the sketches `y_sketch` and
+`z_sketch`. Test matrices are regenerated exactly at load time from the
+recorded distribution, seed, family identifier, global row index, dimension,
+and dtype. This makes the test matrices independent of worker count and batch
+layout while reducing nonsymmetric cache storage by approximately one half.
+Set `sampling.store_test_matrices` to `true` when a fully materialised
+four-family cache is specifically required. Existing NumPy caches that
+already contain test matrices and historical multipart HDF5 caches continue
+to load unchanged.
+
+`sampling.test_distribution` may be `auto`, `gaussian`,
+`circular_complex_gaussian`, `sparse_jl`, `complex_sparse_jl`, or `srht`.
+`auto` chooses Gaussian tests for real operators and unit-variance circular
+complex Gaussian tests for complex operators. Sparse JL recipes additionally
+use `sampling.sparse_inverse_density` (default `8`). Generator version 2 places
+exactly one nonzero in every complete eight-row window for each coordinate;
+real tests use a random sign and complex tests use a random phase from
+`{1, i, -1, -i}`. Distribution, density, and generator version are included in
+cache identity, resumption checks, manifests, and validation. Existing
+`gaussian_seed_sequence` caches retain their historical NumPy regeneration
+path; new caches use the counter-based recipe shared by Rust and Python.
+
+For a large cache, `sampling.load_count` limits factorisation to the first N
+validated rows without modifying the cache. This is useful when one cache was
+generated for several ID tolerances: each case can load only its expected
+requirement and RSRS will stop with the exact larger total if that prefix is
+insufficient. Leave it null to load every available row.
 
 The sampling command treats `--samples` as a target, not as an instruction to
 regenerate everything:
@@ -264,3 +303,77 @@ name, and `--output-dir` selects another destination.
 Every generated command contains one complete, versioned JSON case consumed by
 `rsrs-experiment run-case`. Therefore the script itself is an exact record of
 what will run and does not depend on later edits to the dictionary file.
+
+## Result names, catalogue, and saved solutions
+
+When `output` is omitted, generated cases use a descriptive hierarchy containing
+the formulation, test name, ID tolerance, external-near tolerance,
+factorisation type, symmetry, and script date. Every result directory contains
+the resolved `case_definition.json` and `case_fingerprint.sha256`.
+
+Runs are indexed in `results/experiment_index.sqlite` by default. Search by
+formulation and common parameters:
+
+```bash
+rsrs-experiment search --formulation bempp_cl_helmholtz_combined \
+  --kappa 1.73913 --tol-id 0.01 --status complete
+```
+
+Filter arbitrary resolved JSON parameters and return reusable result records:
+
+```bash
+rsrs-experiment search \
+  --parameter operator.parameters.expansion_order=8 \
+  --parameter sampling_operator.parameters.expansion_order=4 \
+  --json
+```
+
+`--paths` returns only matching output directories. The JSON response includes
+the complete case definition and latest report, including paths to numerical
+artifacts.
+
+For normal use, avoid the long search command. Copy
+[`configs/catalog_request_template.json`](../configs/catalog_request_template.json),
+fill in only the filters you remember, and leave the others as `null`:
+
+```json
+{
+  "catalog": "/path/to/results/experiment_index.sqlite",
+  "output": "table",
+  "query": {
+    "formulation": "bempp_cl_helmholtz_combined",
+    "status": "complete",
+    "kappa": 1.73913,
+    "parameters": {
+      "operator.parameters.expansion_order": 8,
+      "sampling_operator.parameters.expansion_order": 4
+    }
+  }
+}
+```
+
+Then run only:
+
+```bash
+rsrs-experiment query my_request.json
+```
+
+Set `output` to `table`, `paths`, or `json`. The same request format will also
+be used by catalogue-driven publication plotting, so the experiment selection
+does not need to be written twice.
+
+Requested solve vectors are stored in `solutions.h5`. It contains `/rhs` and,
+when computed, `/solutions/unpreconditioned`, `/solutions/preconditioned`, and
+`/solutions/direct_rsrs_inverse`. These coefficient matrices can be reused for
+far-field, RCS, or other postprocessing without rerunning GMRES.
+
+When a bundle shares an identical physical operator, tolerance, right-hand-side
+count, and seed, unpreconditioned GMRES is run only for the first case. Later
+cases copy the compatible `/solutions/unpreconditioned` dataset from that first
+archive after verifying that the stored right-hand sides match.
+New cases use `sampling.generator_version = 2`. Sparse JL version 2 places
+exactly one nonzero per global column in every complete
+`sparse_inverse_density`-row window. Version 1 remains available only to
+reproduce an existing cache generated with independent Bernoulli occupancy.
+For complex operators use `complex_sparse_jl`; new configurations reject a
+real `sparse_jl` test matrix embedded in complex arithmetic.

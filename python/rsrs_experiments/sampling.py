@@ -10,13 +10,20 @@ import hashlib
 import multiprocessing as mp
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
 from typing import Any, Literal, Mapping
 
 import numpy as np
 
-from .cache import SampleCache, assemble_cache
+from .cache import (
+    FAMILIES,
+    TEST_GENERATOR_VERSION,
+    SampleCache,
+    assemble_cache,
+    test_rows,
+)
 
 
 ValidationMode = Literal["none", "sampled", "all"]
@@ -31,6 +38,9 @@ class ParallelSamplingConfig:
     workers: int = 1
     batch_size: int = 10
     seed: int = 0
+    test_distribution: str = "auto"
+    sparse_inverse_density: int = 8
+    generator_version: int = TEST_GENERATOR_VERSION
     symmetry: Literal["auto", "symmetric", "nonsymmetric"] = "auto"
     warmup: bool = True
     resume: bool = True
@@ -38,6 +48,9 @@ class ParallelSamplingConfig:
     validation_workers: int | None = None
     validation_batch_size: int | None = None
     validation_tolerance: float = 5.0e-4
+    store_test_matrices: bool = False
+    workspace: Path | None = None
+    cleanup_workspace: bool = True
     environment: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -47,6 +60,10 @@ class ParallelSamplingConfig:
             raise ValueError("validation_workers must be positive")
         if self.validation_batch_size is not None and self.validation_batch_size < 1:
             raise ValueError("validation_batch_size must be positive")
+        if self.sparse_inverse_density < 1:
+            raise ValueError("sparse_inverse_density must be positive")
+        if self.generator_version not in {1, TEST_GENERATOR_VERSION}:
+            raise ValueError(f"unsupported test generator version {self.generator_version}")
 
 
 @dataclass(frozen=True)
@@ -121,20 +138,6 @@ def _worker_init(operator_spec: Mapping[str, Any], root: str, environment: Mappi
     _WARMED_Z = False
 
 
-def _gaussian_rows(
-    dimension: int, row_start: int, row_stop: int, seed: int, family: int, dtype: np.dtype
-) -> np.ndarray:
-    rows = []
-    complex_values = np.issubdtype(dtype, np.complexfloating)
-    for row in range(row_start, row_stop):
-        rng = np.random.default_rng(np.random.SeedSequence([seed, family, row]))
-        values = rng.standard_normal(dimension)
-        if complex_values:
-            values = values + 1j * rng.standard_normal(dimension)
-        rows.append(np.asarray(values, dtype=dtype))
-    return np.ascontiguousarray(np.stack(rows, axis=1))
-
-
 def _has_z(operator: Any, symmetry: str) -> bool:
     if symmetry == "symmetric":
         return False
@@ -164,17 +167,25 @@ def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         np.save(temporary_points, points)
         temporary_points.replace(points_path)
     started = time.perf_counter()
-    omega_y = _gaussian_rows(dimension, row_start, row_stop, task["seed"], 0, dtype)
+    omega_y = test_rows(
+        dimension, row_start, row_stop, task["seed"], 0, dtype,
+        task["test_distribution"], task["sparse_inverse_density"], task["generator_version"],
+    ).T
     if task["warmup"] and not _WARMED_Y:
         _apply(operator, omega_y[:, :1])
         _WARMED_Y = True
     y_started = time.perf_counter()
     y = _apply(operator, omega_y)
     y_seconds = time.perf_counter() - y_started
-    values = {"y_test": omega_y.T, "y_sketch": y.T}
+    values = {"y_sketch": y.T}
+    if task["store_test_matrices"]:
+        values["y_test"] = omega_y.T
     z_seconds = 0.0
     if has_z:
-        omega_z = _gaussian_rows(dimension, row_start, row_stop, task["seed"], 1, dtype)
+        omega_z = test_rows(
+            dimension, row_start, row_stop, task["seed"], 1, dtype,
+            task["test_distribution"], task["sparse_inverse_density"], task["generator_version"],
+        ).T
         transpose = _transpose(operator)
         if task["warmup"] and not _WARMED_Z:
             _apply(transpose, omega_z[:, :1])
@@ -182,7 +193,9 @@ def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         z_started = time.perf_counter()
         z = _apply(transpose, omega_z)
         z_seconds = time.perf_counter() - z_started
-        values.update({"z_test": omega_z.T, "z_sketch": z.T})
+        values["z_sketch"] = z.T
+        if task["store_test_matrices"]:
+            values["z_test"] = omega_z.T
 
     chunk = Path(task["chunk"])
     temporary = chunk.with_suffix(".tmp.npz")
@@ -221,7 +234,17 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
     operator = _OPERATOR
     row_start, row_stop = int(task["row_start"]), int(task["row_stop"])
     arrays = Path(task["cache"]) / "arrays"
-    y_test = np.asarray(np.load(arrays / "y_test.npy", mmap_mode="r")[row_start:row_stop])
+    y_test_path = arrays / "y_test.npy"
+    y_test = (
+        np.asarray(np.load(y_test_path, mmap_mode="r")[row_start:row_stop])
+        if y_test_path.is_file()
+        else test_rows(
+            int(task["dimension"]), row_start, row_stop, int(task["seed"]), 0,
+            np.dtype(task["dtype"]),
+            str(task["test_distribution"]), int(task["sparse_inverse_density"]),
+            int(task["generator_version"]),
+        )
+    )
     y_sketch = np.asarray(np.load(arrays / "y_sketch.npy", mmap_mode="r")[row_start:row_stop])
     actual_y = _apply(operator, y_test.T).T
     y_row_errors = np.linalg.norm(actual_y - y_sketch, axis=1) / np.maximum(
@@ -229,8 +252,18 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
     )
     errors = {"y": float(y_row_errors.max())}
     z_test_path = arrays / "z_test.npy"
-    if z_test_path.exists():
-        z_test = np.asarray(np.load(z_test_path, mmap_mode="r")[row_start:row_stop])
+    z_sketch_path = arrays / "z_sketch.npy"
+    if z_test_path.exists() or z_sketch_path.exists():
+        z_test = (
+            np.asarray(np.load(z_test_path, mmap_mode="r")[row_start:row_stop])
+            if z_test_path.is_file()
+            else test_rows(
+                int(task["dimension"]), row_start, row_stop, int(task["seed"]), 1,
+                np.dtype(task["dtype"]),
+                str(task["test_distribution"]), int(task["sparse_inverse_density"]),
+                int(task["generator_version"]),
+            )
+        )
         z_sketch = np.asarray(
             np.load(arrays / "z_sketch.npy", mmap_mode="r")[row_start:row_stop]
         )
@@ -269,14 +302,14 @@ def _existing_result(
                 return None
             if str(values["fingerprint"].item()) != fingerprint:
                 return None
-            y = values["y_test"]
+            y = values["y_sketch"]
             return {
                 "row_start": row_start,
                 "row_stop": row_stop,
                 "count": row_stop - row_start,
                 "dimension": int(y.shape[1]),
                 "dtype": y.dtype.str,
-                "has_z": "z_test" in values,
+                "has_z": "z_sketch" in values,
                 "worker_pid": None,
                 "worker_directory": None,
                 "chunk": str(chunk),
@@ -301,8 +334,14 @@ def _selected_validation(
 
 def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     output = Path(config.output).resolve()
-    chunks = output / "chunks"
-    workers_root = output / "workers"
+    output.mkdir(parents=True, exist_ok=True)
+    workspace = (
+        Path(os.path.expandvars(str(config.workspace))).resolve()
+        if config.workspace is not None
+        else output
+    )
+    chunks = workspace / "chunks"
+    workers_root = workspace / "workers"
     chunks.mkdir(parents=True, exist_ok=True)
     workers_root.mkdir(parents=True, exist_ok=True)
     tasks = []
@@ -315,6 +354,9 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
             {
                 "operator": dict(config.operator),
                 "seed": config.seed,
+                "test_distribution": config.test_distribution,
+                "sparse_inverse_density": config.sparse_inverse_density,
+                "generator_version": config.generator_version,
                 "symmetry": config.symmetry,
             },
             sort_keys=True,
@@ -329,8 +371,14 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                 effective_sample_count = max(
                     effective_sample_count, int(previous.get("sample_count", 0))
                 )
+            else:
+                raise ValueError(
+                    f"sample cache {output} uses a different operator, seed, "
+                    "symmetry, or test distribution; choose a new output path "
+                    "instead of overwriting it"
+                )
         except (OSError, ValueError, TypeError):
-            pass
+            raise
     for row_start, row_stop in _ranges(effective_sample_count, config.batch_size):
         chunk = chunks / f"batch_{row_start:09d}_{row_stop:09d}.npz"
         existing = (
@@ -346,11 +394,15 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                     "row_start": row_start,
                     "row_stop": row_stop,
                     "seed": config.seed,
+                    "test_distribution": config.test_distribution,
+                    "sparse_inverse_density": config.sparse_inverse_density,
+                    "generator_version": config.generator_version,
                     "symmetry": config.symmetry,
                     "warmup": config.warmup,
                     "fingerprint": fingerprint,
                     "chunk": str(chunk),
                     "cache": str(output),
+                    "store_test_matrices": config.store_test_matrices,
                 }
             )
 
@@ -392,7 +444,15 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     sampling_seconds = time.perf_counter() - started
     completed.sort(key=lambda item: item["row_start"])
     print("[sampling] assembling row-ordered sample arrays", flush=True)
-    cache = assemble_cache(output, completed)
+    cache = assemble_cache(
+        output,
+        completed,
+        store_test_matrices=config.store_test_matrices,
+        seed=config.seed,
+        distribution=config.test_distribution,
+        sparse_inverse_density=config.sparse_inverse_density,
+        generator_version=config.generator_version,
+    )
     print(
         f"[sampling] assembled rows={effective_sample_count} elapsed={sampling_seconds:.1f}s",
         flush=True,
@@ -411,6 +471,12 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                 "row_start": row_start,
                 "row_stop": row_stop,
                 "cache": str(output),
+                "seed": config.seed,
+                "test_distribution": config.test_distribution,
+                "sparse_inverse_density": config.sparse_inverse_density,
+                "generator_version": config.generator_version,
+                "dimension": completed[0]["dimension"],
+                "dtype": completed[0]["dtype"],
             }
             for row_start, row_stop in selected
         ]
@@ -474,6 +540,21 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                 "seed": config.seed,
                 "batch_size": config.batch_size,
                 "fingerprint": fingerprint,
+                "test_storage": "dense" if config.store_test_matrices else "regenerate",
+                "stored_families": (
+                    list(FAMILIES if first["has_z"] else FAMILIES[:2])
+                    if config.store_test_matrices
+                    else ["y_sketch", "z_sketch"] if first["has_z"] else ["y_sketch"]
+                ),
+                "test_generator": {
+                    "type": "rsrs_counter_based",
+                    "version": config.generator_version,
+                    "seed": config.seed,
+                    "families": {"y_test": 0, "z_test": 1},
+                    "distribution": config.test_distribution,
+                    "sparse_inverse_density": config.sparse_inverse_density,
+                    "complex_convention": "circular_unit_variance",
+                },
                 "points_file": "points.npy" if (output / "points.npy").is_file() else None,
             },
             indent=2,
@@ -481,4 +562,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
         + "\n"
     )
     (output / "sampling_report.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+    if config.cleanup_workspace and workspace != output:
+        shutil.rmtree(chunks, ignore_errors=True)
+        shutil.rmtree(workers_root, ignore_errors=True)
     return ParallelSamplingResult(cache, report)

@@ -40,6 +40,14 @@ CATALOGS: dict[str, dict[int, Choice]] = {
         1: Choice("symmetric", "generate Y only"),
         2: Choice("nonsymmetric", "generate Y and Z"),
     },
+    "test_distribution": {
+        0: Choice("auto", "Gaussian for real operators; circular complex Gaussian for complex operators"),
+        1: Choice("gaussian", "independent real Gaussian entries"),
+        2: Choice("circular_complex_gaussian", "unit-variance circular complex Gaussian entries"),
+        3: Choice("sparse_jl", "sparse real Rademacher JL entries"),
+        4: Choice("complex_sparse_jl", "sparse complex four-phase JL entries"),
+        5: Choice("srht", "randomly signed subsampled Hadamard rows"),
+    },
     "gmres": {
         0: Choice("none", "do not run GMRES"),
         1: Choice("unpreconditioned", "unpreconditioned only; no samples or factors"),
@@ -83,25 +91,40 @@ DEFAULTS: dict[str, Any] = {
         "OPENBLAS_NUM_THREADS": None,
         "MKL_NUM_THREADS": None,
         "OMP_NUM_THREADS": None,
+        "NUMBA_NUM_THREADS": None,
+        "RAYON_NUM_THREADS": None,
     },
     "execution": {
         "factorization_blas_threads": 1,
+        "factorization_openmp_threads": 1,
         "rsrs_apply_blas_threads": 1,
+        "rsrs_apply_openmp_threads": 1,
+        "target_openmp_threads": None,
+        "target_numba_threads": None,
     },
     "operator": 0,
     "operator_parameters": {"cells_per_axis": 8},
+    # Used only to resolve an omitted fixed-rank leaf size. BIEGrid operators
+    # are inferred as ``square``; mesh-backed operators should state whether
+    # their degrees of freedom form a surface or a volume.
+    "geometry_class": None,
     "sampling_operator": None,
     "sampling_operator_parameters": None,
     "sample_cache": None,
     "output": None,
+    "catalog": None,
     "sampling": {
         "target": 0,
         "save_samples": True,
         "workers": 1,
         "batch_size": 10,
         "seed": 0,
+        "test_distribution": 0,
+        "sparse_inverse_density": 8,
+        "generator_version": 2,
         "symmetry": 0,
         "validation": "none",
+        "store_test_matrices": False,
     },
     "rsrs": {
         "oversampling": 8,
@@ -127,6 +150,7 @@ DEFAULTS: dict[str, Any] = {
         "fact_type": 1,
         "factorization_threads": 1,
         "apply_threads": 1,
+        "rayon_threads_by_level": None,
         "flush_factors": False,
         "store_far": False,
     },
@@ -135,10 +159,12 @@ DEFAULTS: dict[str, Any] = {
         "error_seed": 1701,
         "spectral": {
             "enabled": True,
+            "method": "lanczos",
             "iterations": 10,
             "block_size": 2,
             "tolerance": 1.0e-3,
             "seed": 2701,
+            "log_every": 1,
         },
         "historical_errors": {
             "application_samples": 10,
@@ -156,6 +182,60 @@ DEFAULTS: dict[str, Any] = {
         },
     },
 }
+
+
+_GEOMETRY_CLASS_ALIASES = {
+    "square": "square",
+    "2d": "square",
+    "surface": "surface",
+    "3d_surface": "surface",
+    "volume": "volume",
+    "3d_volume": "volume",
+}
+
+_FIXED_RANK_LEAF_MULTIPLIERS = {
+    "square": 4,
+    "surface": 6,
+    "volume": 8,
+}
+
+
+def resolve_leaf_size(
+    requested: Any,
+    *,
+    tol_id: Any,
+    geometry_class: Any = None,
+) -> int:
+    """Resolve the octree leaf size using the policy from rsrs-exps main.
+
+    An explicit positive leaf size always wins. Adaptive ID uses 50 points per
+    leaf. In fixed-rank mode, rank ``k`` uses ``4k`` for square/2D problems,
+    ``6k`` for 3D surfaces, and ``8k`` for 3D volumes.
+    """
+    if requested is not None:
+        leaf_size = int(requested)
+        if leaf_size <= 0 or float(requested) != leaf_size:
+            raise ValueError("rsrs.leaf_size must be a positive integer")
+        return leaf_size
+
+    id_value = float(tol_id)
+    if id_value < 1.0:
+        return 50
+    rank = int(id_value)
+    if rank <= 0 or id_value != rank:
+        raise ValueError(
+            "fixed-rank rsrs.tol_id must be a positive integer when "
+            "rsrs.leaf_size is omitted"
+        )
+    try:
+        normalized_geometry = _GEOMETRY_CLASS_ALIASES[str(geometry_class).lower()]
+    except KeyError as exc:
+        allowed = ", ".join(_FIXED_RANK_LEAF_MULTIPLIERS)
+        raise ValueError(
+            "geometry_class is required when fixed-rank rsrs.tol_id is used "
+            f"without an explicit rsrs.leaf_size; choose {allowed}"
+        ) from exc
+    return _FIXED_RANK_LEAF_MULTIPLIERS[normalized_geometry] * rank
 
 
 def _choice(catalog: str, value: Any) -> str:
@@ -189,6 +269,28 @@ def _deep_merge(base: Mapping[str, Any], update: Mapping[str, Any]) -> dict[str,
         else:
             result[key] = value
     return result
+
+
+def _compact_number(value: Any) -> str:
+    number = float(value)
+    if number == 0.0:
+        return "0"
+    rendered = f"{number:.0e}"
+    return rendered.replace("e+0", "e").replace("e-0", "e-").replace("e+", "e")
+
+
+def _default_result_path(name: str, operator_type: str, rsrs: Mapping[str, Any]) -> str:
+    formulation = _slug(operator_type)
+    case = _slug(name)
+    details = "__".join(
+        (
+            f"id-{_compact_number(rsrs['tol_id'])}",
+            f"ext-{_compact_number(rsrs['tol_ext_near'])}",
+            _slug(str(rsrs["fact_type"])),
+            _slug(str(rsrs["symmetry"])),
+        )
+    )
+    return f"results/experiments/{formulation}/{case}__{details}"
 
 
 def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, Any]:
@@ -255,17 +357,28 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
         ("fact_type", "factorization"),
     ):
         rsrs[key] = _choice(catalog, rsrs[key])
+    geometry_class = case["geometry_class"]
+    if geometry_class is None and operator_spec["operator_type"].startswith("biegrid_"):
+        geometry_class = "square"
     tree = {
         "max_tree_depth": int(rsrs.pop("max_tree_depth")),
-        "leaf_size": rsrs.pop("leaf_size"),
+        "leaf_size": resolve_leaf_size(
+            rsrs.pop("leaf_size"),
+            tol_id=rsrs["tol_id"],
+            geometry_class=geometry_class,
+        ),
     }
     threads = {
         "factorization_threads": int(rsrs.pop("factorization_threads")),
         "apply_threads": int(rsrs.pop("apply_threads")),
+        "rayon_threads_by_level": rsrs.pop("rayon_threads_by_level", None),
     }
     rsrs.update({"schema_version": 1, "tree": tree, "threads": threads})
     sampling = dict(case["sampling"])
     sampling["symmetry"] = _choice("sampling_symmetry", sampling["symmetry"])
+    sampling["test_distribution"] = _choice(
+        "test_distribution", sampling.get("test_distribution", 0)
+    )
     diagnostics = dict(case["diagnostics"])
     diagnostics["gmres"] = dict(diagnostics["gmres"])
     diagnostics["gmres"]["mode"] = _choice("gmres", diagnostics["gmres"]["mode"])
@@ -282,10 +395,13 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
     return {
         "schema_version": 1,
         "name": name,
+        "geometry_class": geometry_class,
         "operator": operator_spec,
         "sampling_operator": sampling_operator_spec,
         "sample_cache": case["sample_cache"],
-        "output": case["output"] or f"results/experiments/{name}",
+        "output": case["output"]
+        or _default_result_path(name, operator_spec["operator_type"], rsrs),
+        "catalog": case["catalog"],
         "sampling": sampling,
         "rsrs": rsrs,
         "diagnostics": diagnostics,
@@ -373,20 +489,25 @@ def render_script(
             if value is not None
         )
     lines += ["", "set -euo pipefail", ""]
-    baseline_operators: set[str] = set()
+    baseline_outputs: dict[str, str] = {}
     share_baseline = bool(definition.get("SHARE_UNPRECONDITIONED", True))
     for test_name, options in tests:
         case = compile_case(options, name=test_name)
+        if options.get("output") is None:
+            case["output"] = str(Path(case["output"]) / stamp)
         gmres = case["diagnostics"]["gmres"]
         identity = json.dumps(
             [case["operator"], gmres["tolerance"], gmres["rhs_count"], gmres["seed"]],
             sort_keys=True,
         )
         if share_baseline and gmres["mode"] == "both":
-            if identity in baseline_operators:
+            if identity in baseline_outputs:
                 gmres["mode"] = "preconditioned"
+                gmres["reuse_unpreconditioned_from"] = str(
+                    Path(baseline_outputs[identity]) / "solutions.h5"
+                )
             else:
-                baseline_operators.add(identity)
+                baseline_outputs[identity] = case["output"]
         environment = " ".join(
             f"{key}={shlex.quote(str(value))}"
             for key, value in case.get("environment", {}).items()

@@ -1,0 +1,43 @@
+{
+  "_help": [
+    "The query chooses completed experiments from SQLite.",
+    "Run: rsrs-experiment plot-request my_plot_request.json",
+    "GMRES plotting is active. RCS and field-plane requests are documented here while their Bempp postprocessor adapter is completed."
+  ],
+  "catalog": "results/experiment_index.sqlite",
+  "query": {
+    "formulation": "bempp_cl_helmholtz_combined",
+    "status": "complete",
+    "kappa": null,
+    "tol_id": null,
+    "tol_ext_near": null,
+    "limit": 20,
+    "parameters": {
+      "operator.parameters.grid": null,
+      "operator.parameters.expansion_order": null,
+      "sampling_operator.parameters.expansion_order": null
+    }
+  },
+  "plots": {
+    "output_directory": "plots/catalogue_selection",
+    "gmres_residuals": {
+      "enabled": true,
+      "filename": "gmres_residuals.png",
+      "title": null
+    },
+    "rcs": {
+      "enabled": false,
+      "planes": ["xy", "xz", "yz"],
+      "solutions": ["preconditioned", "direct_rsrs_inverse"],
+      "include_aggregate": false,
+      "angles": 361
+    },
+    "field_planes": {
+      "enabled": false,
+      "planes": ["xy", "xz", "yz"],
+      "solutions": ["preconditioned"],
+      "points_per_axis": 300,
+      "padding_fraction_per_axis": 0.75
+    }
+  }
+}

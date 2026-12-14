@@ -128,18 +128,20 @@ emits the same versioned configuration object accepted by the Python API and
 the native Rust API and does not maintain a separate numerical implementation.
 Missing fields are resolved by the `bempp_rsrs` options object.
 
-Tree leaf size is represented as an optional setting:
+Tree leaf size can be explicit or selected by the experiment configuration:
 
 ```python
 RsrsOptions(
-    leaf_size=None,  # use the existing automatic/default octree logic
+    leaf_size=None,  # use the geometry-aware policy below
 )
 ```
 
-When the user provides a positive `leaf_size`, it is passed to octree
-construction explicitly. When it is absent or `None`, the current operator and
-geometry-specific leaf-size selection is left unchanged. Configuration reports
-must record both the requested value and the effective value chosen at runtime.
+An explicit positive `leaf_size` always wins. When it is absent or `None`, an
+adaptive ID tolerance uses 50 points per leaf. A prescribed rank `k` uses
+`4*k` for a square/2D geometry, `6*k` for a 3D surface, and `8*k` for a 3D
+volume. BIEGrid operators infer `geometry_class="square"`; mesh-backed fixed-rank
+cases must set `geometry_class` to `surface` or `volume`. The compiled case
+contains the effective integer leaf size, so the choice is reproducible.
 
 Factorisation results return a structured report rather than relying on parsed
 terminal output. At minimum it contains:

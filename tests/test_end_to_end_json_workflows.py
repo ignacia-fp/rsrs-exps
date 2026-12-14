@@ -245,7 +245,7 @@ def test_json_template_generates_and_runs_correct_case(
     assert "condition_rsrs_estimate_2" in report["errors"]
     assert "condition_target_via_rsrs_estimate_2" in report["errors"]
     if operator in {6, 7}:
-        assert report["error_estimation"]["method"] == "block_power_normal_operator"
+        assert report["error_estimation"]["method"] == "arpack_lanczos_normal_operator"
     worker_directories: dict[int, str] = {}
     for batch in sampling_report["batch_results"]:
         if batch["worker_pid"] is not None:

@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 from datetime import date
 import json
+import os
 from pathlib import Path
 
 from .cache import SampleCache
+from .calibration import calibration_parser
+from .catalog import search_catalog, search_catalog_request
 from .configuration import load_definition, option_guide, render_script
-from .plotting import plot_error_summary
+from .plotting import plot_error_summary, plot_gmres_residuals
 from .runner import run_case, run_rsrs
+from .scattering import postprocess_scattering
 from .sampling import ParallelSamplingConfig, sample_operator
 
 
@@ -25,6 +29,13 @@ def _json(value: str) -> dict:
     return json.loads(path.read_text()) if is_file else json.loads(value)
 
 
+def _postprocessing_stop_marker() -> Path | None:
+    configured = os.environ.get("RSRS_POSTPROCESSING_STOP_FILE")
+    candidates = [Path(configured).expanduser()] if configured else []
+    candidates.extend(parent / ".rsrs-stop-postprocessing" for parent in (Path.cwd(), *Path.cwd().parents))
+    return next((path for path in candidates if path.exists()), None)
+
+
 def _sample(args: argparse.Namespace) -> int:
     spec = {"operator_type": args.operator, "parameters": _json(args.parameters)}
     result = sample_operator(
@@ -35,12 +46,17 @@ def _sample(args: argparse.Namespace) -> int:
             workers=args.workers,
             batch_size=args.batch_size,
             seed=args.seed,
+            test_distribution=args.test_distribution,
+            sparse_inverse_density=args.sparse_inverse_density,
+            generator_version=args.generator_version,
             symmetry=args.symmetry,
             resume=not args.no_resume,
             validation=args.validate,
             validation_workers=args.validation_workers,
             validation_batch_size=args.validation_batch_size,
             validation_tolerance=args.validation_tolerance,
+            store_test_matrices=args.store_test_matrices,
+            workspace=args.workspace,
         )
     )
     print(result.cache.path)
@@ -74,6 +90,132 @@ def _plot(args: argparse.Namespace) -> int:
 
 def _options(args: argparse.Namespace) -> int:
     print(option_guide(), end="")
+    return 0
+
+
+def _catalog_search(args: argparse.Namespace) -> int:
+    filters = {}
+    for item in args.parameter:
+        if "=" not in item:
+            raise ValueError(f"parameter filter must be PATH=VALUE, got {item!r}")
+        key, raw = item.split("=", 1)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        filters[key] = value
+    rows = search_catalog(
+        args.catalog,
+        operator=args.formulation,
+        name=args.name,
+        status=args.status,
+        tol_id=args.tol_id,
+        tol_ext_near=args.tol_ext_near,
+        kappa=args.kappa,
+        contains=args.contains,
+        parameter_filters=filters,
+        limit=args.limit,
+    )
+    if args.paths:
+        for row in rows:
+            print(row["output"])
+    elif args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print("STATUS\tFORMULATION\tKAPPA\tID_TOL\tEXT_NEAR\tNAME\tOUTPUT")
+        for row in rows:
+            print(
+                "\t".join(
+                    str(row.get(key, ""))
+                    for key in (
+                        "status",
+                        "operator_type",
+                        "kappa",
+                        "tol_id",
+                        "tol_ext_near",
+                        "name",
+                        "output",
+                    )
+                )
+            )
+    return 0
+
+
+def _catalog_query(args: argparse.Namespace) -> int:
+    request = json.loads(args.request.expanduser().read_text())
+    rows = search_catalog_request(request)
+    output = str(request.get("output", "table")).lower()
+    if output == "paths":
+        for row in rows:
+            print(row["output"])
+    elif output == "json":
+        print(json.dumps(rows, indent=2))
+    elif output == "table":
+        print("STATUS\tFORMULATION\tKAPPA\tID_TOL\tEXT_NEAR\tNAME\tOUTPUT")
+        for row in rows:
+            print(
+                "\t".join(
+                    str(row.get(key, ""))
+                    for key in (
+                        "status",
+                        "operator_type",
+                        "kappa",
+                        "tol_id",
+                        "tol_ext_near",
+                        "name",
+                        "output",
+                    )
+                )
+            )
+    else:
+        raise ValueError("catalog request output must be table, paths, or json")
+    return 0
+
+
+def _plot_request(args: argparse.Namespace) -> int:
+    stop_file = _postprocessing_stop_marker()
+    if stop_file:
+        print(f"[postprocess] skipped because stop marker exists: {stop_file}")
+        return 0
+    request = json.loads(args.request.expanduser().read_text())
+    rows = search_catalog_request(request)
+    if not rows:
+        raise ValueError("plot request matched no experiments")
+    plots = dict(request.get("plots", {}))
+    destination = Path(plots.get("output_directory", "plots")).expanduser()
+    if plots.get("gmres_residuals", {}).get("enabled", False):
+        settings = dict(plots["gmres_residuals"])
+        path = destination / settings.get("filename", "gmres_residuals.png")
+        print(plot_gmres_residuals(rows, path, title=settings.get("title")))
+    unsupported = [
+        name
+        for name in ("rcs", "field_planes")
+        if dict(plots.get(name, {})).get("enabled", False)
+    ]
+    if unsupported:
+        raise NotImplementedError(
+            "catalogue selection works, but these plots still need the physical "
+            f"postprocessor adapter: {', '.join(unsupported)}"
+        )
+    return 0
+
+
+def _scattering(args: argparse.Namespace) -> int:
+    stop_file = _postprocessing_stop_marker()
+    if stop_file:
+        print(f"[postprocess] skipped because stop marker exists: {stop_file}")
+        return 0
+    result = postprocess_scattering(
+        args.output,
+        planes=tuple(args.planes),
+        angle_count=args.angles,
+        plane_points=args.plane_points,
+        plane_padding=args.plane_padding,
+        include_incident=not args.scattered_only,
+        generate_rcs=not args.skip_rcs,
+        generate_field_planes=not args.skip_field_planes,
+    )
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -130,6 +272,16 @@ def parser() -> argparse.ArgumentParser:
     sample.add_argument("--workers", type=int, default=1)
     sample.add_argument("--batch-size", type=int, default=10)
     sample.add_argument("--seed", type=int, default=0)
+    sample.add_argument(
+        "--test-distribution",
+        choices=(
+            "auto", "gaussian", "circular_complex_gaussian",
+            "sparse_jl", "complex_sparse_jl", "srht",
+        ),
+        default="auto",
+    )
+    sample.add_argument("--sparse-inverse-density", type=int, default=8)
+    sample.add_argument("--generator-version", type=int, choices=(1, 2), default=2)
     sample.add_argument("--symmetry", choices=("auto", "symmetric", "nonsymmetric"), default="auto")
     sample.add_argument("--output", type=Path, required=True)
     sample.add_argument("--no-resume", action="store_true")
@@ -137,6 +289,16 @@ def parser() -> argparse.ArgumentParser:
     sample.add_argument("--validation-workers", type=int)
     sample.add_argument("--validation-batch-size", type=int)
     sample.add_argument("--validation-tolerance", type=float, default=5.0e-4)
+    sample.add_argument(
+        "--store-test-matrices",
+        action="store_true",
+        help="store dense test matrices instead of regenerating the selected distribution",
+    )
+    sample.add_argument(
+        "--workspace",
+        type=Path,
+        help="temporary chunk/worker workspace, preferably node-local scratch",
+    )
     sample.set_defaults(handler=_sample)
     run = commands.add_parser("run", help="factorize a saved sample cache and report errors")
     run.add_argument("--cache", type=Path, required=True)
@@ -157,6 +319,51 @@ def parser() -> argparse.ArgumentParser:
     plot.set_defaults(handler=_plot)
     options = commands.add_parser("options", help="print the numbered option guide")
     options.set_defaults(handler=_options)
+    search = commands.add_parser(
+        "search", help="search the SQLite experiment catalogue"
+    )
+    search.add_argument("--catalog", type=Path, default=Path("results/experiment_index.sqlite"))
+    search.add_argument("--formulation", help="operator type, such as bempp_cl_helmholtz_combined")
+    search.add_argument("--name")
+    search.add_argument("--status")
+    search.add_argument("--tol-id", type=float)
+    search.add_argument("--tol-ext-near", type=float)
+    search.add_argument("--kappa", type=float)
+    search.add_argument("--contains", help="free-text search in the resolved case JSON")
+    search.add_argument(
+        "--parameter",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="exact nested case filter; repeat as needed",
+    )
+    search.add_argument("--limit", type=int, default=50)
+    search.add_argument("--json", action="store_true", help="return definitions and reports as JSON")
+    search.add_argument("--paths", action="store_true", help="return only matching output directories")
+    search.set_defaults(handler=_catalog_search)
+    query = commands.add_parser(
+        "query", help="search the experiment catalogue using a fill-in JSON request"
+    )
+    query.add_argument("request", type=Path, help="catalog request JSON file")
+    query.set_defaults(handler=_catalog_query)
+    plot_request = commands.add_parser(
+        "plot-request", help="create publication plots selected by a JSON catalogue request"
+    )
+    plot_request.add_argument("request", type=Path)
+    plot_request.set_defaults(handler=_plot_request)
+    scattering = commands.add_parser(
+        "postprocess-scattering",
+        help="write RCS curves and plane-field VTU files from solutions.h5",
+    )
+    scattering.add_argument("output", type=Path, help="completed experiment directory")
+    scattering.add_argument("--planes", nargs="+", choices=("xy", "xz", "yz"), default=("xy", "xz", "yz"))
+    scattering.add_argument("--angles", type=int, default=361)
+    scattering.add_argument("--plane-points", type=int, default=300)
+    scattering.add_argument("--plane-padding", type=float, default=0.75)
+    scattering.add_argument("--scattered-only", action="store_true")
+    scattering.add_argument("--skip-rcs", action="store_true")
+    scattering.add_argument("--skip-field-planes", action="store_true")
+    scattering.set_defaults(handler=_scattering)
     build = commands.add_parser(
         "build", help="build a script using settings contained in one configuration file"
     )
@@ -171,6 +378,7 @@ def parser() -> argparse.ArgumentParser:
     render.add_argument("--date", help="override creation date (YYYY-MM-DD)")
     render.add_argument("--executable", default="rsrs-experiment run-case", help="driver command")
     render.set_defaults(handler=_render)
+    calibration_parser(commands)
     return root
 
 

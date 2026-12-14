@@ -4,12 +4,64 @@ import numpy as np
 import pytest
 
 from rsrs_experiments import ParallelSamplingConfig, run_rsrs, sample_operator
-from rsrs_experiments.cache import SampleCache
+from rsrs_experiments.cache import SampleCache, test_rows as canonical_test_rows
 from rsrs_experiments.runner import _apply as runner_apply
-from rsrs_experiments.runner import _block_spectral_norm, _errors
+from rsrs_experiments.runner import (
+    _arnoldi_spectral_norm,
+    _block_spectral_norm,
+    _errors,
+    _lanczos_spectral_norm,
+    _reuse_unpreconditioned_solution,
+)
 from rsrs_experiments import runner
 from rsrs_experiments.sampling import _apply as sampling_apply
 from so_kernels import create_operator
+
+
+@pytest.mark.parametrize(
+    ("distribution", "dtype"),
+    [
+        ("gaussian", np.float64),
+        ("circular_complex_gaussian", np.complex128),
+        ("sparse_jl", np.float64),
+        ("complex_sparse_jl", np.complex128),
+        ("srht", np.float64),
+    ],
+)
+def test_canonical_test_distributions_are_chunk_invariant(distribution, dtype):
+    complete = canonical_test_rows(32, 0, 16, 123, 0, dtype, distribution, 8)
+    chunked = np.concatenate(
+        [
+            canonical_test_rows(32, 0, 7, 123, 0, dtype, distribution, 8),
+            canonical_test_rows(32, 7, 16, 123, 0, dtype, distribution, 8),
+        ]
+    )
+    np.testing.assert_allclose(complete, chunked, rtol=2e-15, atol=2e-15)
+    assert not np.array_equal(
+        complete, canonical_test_rows(32, 0, 16, 123, 1, dtype, distribution, 8)
+    )
+
+
+def test_sparse_and_srht_distribution_normalizations():
+    sparse = canonical_test_rows(256, 0, 512, 321, 0, np.float64, "sparse_jl", 8)
+    assert abs(np.count_nonzero(sparse) / sparse.size - 1 / 8) < 0.01
+    assert abs(np.mean(sparse**2) - 1.0) < 0.08
+    reshaped = sparse.reshape(512 // 8, 8, 256)
+    np.testing.assert_array_equal(np.count_nonzero(reshaped, axis=1), 1)
+
+    complex_sparse = canonical_test_rows(
+        256, 0, 512, 322, 0, np.complex128, "complex_sparse_jl", 8
+    )
+    assert abs(np.mean(np.abs(complex_sparse) ** 2) - 1.0) < 0.08
+    assert abs(np.mean(complex_sparse**2)) < 0.08
+
+    srht = canonical_test_rows(32, 0, 16, 323, 0, np.float64, "srht")
+    np.testing.assert_allclose(srht @ srht.T, 32 * np.eye(16), atol=0.0)
+
+
+def test_complex_operators_reject_real_test_distributions():
+    with pytest.raises(ValueError, match="real-valued"):
+        canonical_test_rows(16, 0, 4, 3, 0, np.complex128, "sparse_jl")
 
 
 @pytest.mark.parametrize("apply", [runner_apply, sampling_apply])
@@ -42,6 +94,45 @@ def test_block_spectral_norm_matches_dense_singular_value():
     )
     np.testing.assert_allclose(estimate, np.linalg.norm(matrix, ord=2), rtol=1.0e-12)
     assert report["iterations"] >= 1
+
+
+@pytest.mark.parametrize(
+    "estimator", [_arnoldi_spectral_norm, _lanczos_spectral_norm]
+)
+def test_arpack_spectral_norm_estimators_match_dense_singular_value(estimator):
+    matrix = np.array(
+        [
+            [1.0 + 2.0j, 3.0, -1.0j, 0.5],
+            [-2.0j, 4.0 - 1.0j, 0.25, 1.0],
+            [0.5, -1.0j, 2.0, 3.0j],
+            [1.0, 0.25j, -2.0, 1.5],
+        ]
+    )
+    estimate, report = estimator(
+        lambda values: matrix @ values,
+        lambda values: matrix.conj().T @ values,
+        dimension=4,
+        dtype=np.dtype(np.complex128),
+        seed=3,
+        iterations=100,
+        tolerance=1.0e-10,
+    )
+    np.testing.assert_allclose(estimate, np.linalg.norm(matrix, ord=2), rtol=1.0e-8)
+    assert report["converged"]
+    assert report["operator_applications"] >= 1
+
+
+def test_reuse_unpreconditioned_solution_checks_rhs_and_copies_dataset(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    rhs = np.arange(12, dtype=float).reshape(4, 3)
+    solution = rhs + 7.0
+    source = tmp_path / "solutions.h5"
+    with h5py.File(source, "w") as handle:
+        handle.create_dataset("rhs", data=rhs)
+        handle.create_dataset("solutions/unpreconditioned", data=solution)
+    arrays = {"rhs": rhs.copy()}
+    _reuse_unpreconditioned_solution(source, arrays)
+    np.testing.assert_array_equal(arrays["unpreconditioned"], solution)
 
 
 def test_historical_complex_diagnostics_cover_adjoint_and_inverse_routes():
@@ -127,8 +218,20 @@ def test_legacy_multipart_hdf5_cache_is_detected_and_loaded_read_only(tmp_path):
     assert cache.manifest["format"] == "legacy_multipart_hdf5"
     assert cache.manifest["sample_count"] == rows
     bundle = cache.sample_bundle()
-    for name, expected in matrices.items():
-        np.testing.assert_array_equal(getattr(bundle, name), expected)
+    np.testing.assert_array_equal(bundle.y_test, matrices["y_test"])
+    np.testing.assert_array_equal(bundle.y_sketch, matrices["y_sketch"])
+    np.testing.assert_array_equal(bundle.z_test, np.conjugate(matrices["z_test"]))
+    np.testing.assert_array_equal(bundle.z_sketch, np.conjugate(matrices["z_sketch"]))
+    limited = cache.sample_bundle(max_rows=2)
+    assert limited.sample_count == 2
+    np.testing.assert_array_equal(limited.y_test, matrices["y_test"][:2])
+    np.testing.assert_array_equal(limited.y_sketch, matrices["y_sketch"][:2])
+    np.testing.assert_array_equal(
+        limited.z_test, np.conjugate(matrices["z_test"][:2])
+    )
+    np.testing.assert_array_equal(
+        limited.z_sketch, np.conjugate(matrices["z_sketch"][:2])
+    )
     assert not (cache.path / "manifest.json").exists()
 
 
@@ -153,6 +256,9 @@ def test_parallel_batches_are_ordered_independent_and_validated(tmp_path):
     arrays = result.cache.arrays(mmap_mode=None)
     assert arrays["y_test"].shape == (23, 49)
     assert arrays["z_test"].shape == (23, 49)
+    assert not (result.cache.path / "arrays" / "y_test.npy").exists()
+    assert not (result.cache.path / "arrays" / "z_test.npy").exists()
+    assert result.cache.manifest["test_storage"] == "regenerate"
     assert len(result.report["batch_results"]) == 3
     assert len(result.report["validation_results"]) == 4
     assert max(item["max_error"] for item in result.report["validation_results"]) < 1e-13
@@ -185,6 +291,54 @@ def test_parallel_batches_are_ordered_independent_and_validated(tmp_path):
     )
     assert all(item.get("resumed") for item in repeated.report["batch_results"])
     np.testing.assert_array_equal(repeated.cache.arrays()["y_test"], arrays["y_test"])
+
+
+def test_dense_test_storage_remains_available_for_new_caches(tmp_path):
+    specification = {
+        "operator_type": "biegrid_real_symmetric",
+        "parameters": {"cells_per_axis": 4},
+    }
+    result = sample_operator(
+        ParallelSamplingConfig(
+            operator=specification,
+            sample_count=7,
+            output=tmp_path / "dense-tests",
+            workers=1,
+            seed=19,
+            store_test_matrices=True,
+        )
+    )
+    assert (result.cache.path / "arrays" / "y_test.npy").is_file()
+    assert result.cache.manifest["test_storage"] == "dense"
+    bundle = result.cache.sample_bundle()
+    np.testing.assert_array_equal(bundle.y_test, result.cache.arrays()["y_test"])
+
+
+def test_external_workspace_is_consumed_after_sketch_only_assembly(tmp_path):
+    specification = {
+        "operator_type": "biegrid_complex_nonsymmetric",
+        "parameters": {"cells_per_axis": 4},
+    }
+    workspace = tmp_path / "node-scratch"
+    result = sample_operator(
+        ParallelSamplingConfig(
+            operator=specification,
+            sample_count=7,
+            output=tmp_path / "saved-cache",
+            workspace=workspace,
+            workers=1,
+            seed=23,
+            validation="sampled",
+        )
+    )
+    assert not (workspace / "chunks").exists()
+    assert not (workspace / "workers").exists()
+    assert not (result.cache.path / "arrays" / "y_test.npy").exists()
+    assert not (result.cache.path / "arrays" / "z_test.npy").exists()
+    bundle = result.cache.sample_bundle()
+    assert bundle.y_test.shape == bundle.y_sketch.shape
+    assert bundle.z_test is not None
+    assert bundle.z_test.shape == bundle.z_sketch.shape
 
 
 def test_sampling_manifest_records_reproducibility_inputs(tmp_path):
@@ -359,3 +513,11 @@ def test_sample_cache_runs_rsrs_and_extracts_errors(tmp_path):
     assert (tmp_path / "rsrs_result" / "errors_report.json").is_file()
     assert (tmp_path / "rsrs_result" / "factorization_report.json").is_file()
     assert (tmp_path / "rsrs_result" / "solves_report.json").is_file()
+    solutions = tmp_path / "rsrs_result" / "solutions.h5"
+    assert solutions.is_file()
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(solutions, "r") as handle:
+        assert handle["rhs"].shape[1] == 2
+        assert handle["solutions/direct_rsrs_inverse"].shape[1] == 2
+        assert handle["solutions/unpreconditioned"].shape[1] == 2
+        assert handle["solutions/preconditioned"].shape[1] == 2

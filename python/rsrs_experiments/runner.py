@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,10 +14,11 @@ import time
 from typing import Any, Mapping
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, gmres
+from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigs, eigsh, gmres
 from threadpoolctl import threadpool_limits
 
 from .cache import SampleCache
+from .catalog import default_catalog_path, update_catalog
 from .sampling import ParallelSamplingConfig, sample_operator
 
 
@@ -25,19 +28,124 @@ class RsrsRunResult:
     report: dict[str, Any]
 
 
-class _SingleBlasRsrsFactors:
-    """Keep BLAS serial inside Rayon-parallel RSRS factor applications."""
+def _historical_time_stats(report: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the historical ``time_stats`` schema from a native RSRS report.
 
-    def __init__(self, factors: Any, *, blas_threads: int = 1):
+    New native bindings expose the complete ``Stats`` object. Older reduced
+    reports are still backfilled with every quantity that was retained, most
+    importantly the maximum number of active (actually used) sample rows.
+    """
+
+    rsrs = dict(report.get("rsrs", {}))
+    if not rsrs:
+        return None
+    stats = dict(rsrs.get("statistics", {}))
+    limiting = dict(stats.get("limiting_factors", {}))
+    limiting_level = dict(limiting.get("limiting_level", {}))
+    active = int(rsrs.get("max_active_samples_used", rsrs.get("active_samples", 0)))
+    loaded = int(report.get("sample_count", 0))
+    timings = dict(report.get("timings_seconds", {}))
+    estimates = dict(report.get("diagnostic_cost_estimate", {}))
+
+    payload: dict[str, Any] = {
+        "tot_num_samples": active,
+        "max_active_samples_used": active,
+        "loaded_sample_count": loaded,
+        "unused_loaded_sample_count": max(loaded - active, 0),
+        "min_samples": limiting.get("min_samples"),
+        "max_level": limiting.get("max_level"),
+        "limiting_level": limiting_level.get("level"),
+        "leaf_count": limiting.get("leaf_count"),
+        "dim": int(report.get("dimension", rsrs.get("dimension", 0))),
+        "max_boxes": limiting_level.get("num_boxes"),
+        "max_points": limiting_level.get("active_points"),
+        "elapsed_time_at_limiting": limiting_level.get("elapsed_time"),
+        "total_elapsed_time": stats.get("total_elapsed_time"),
+        "total_elapsed_time_wo_sampling": stats.get("total_elapsed_time_wo_sampling"),
+        "factorization_wall_time_seconds": timings.get("factorization"),
+        "sample_handoff_time_seconds": timings.get("sample_handoff"),
+        "sample_cleanup_time_seconds": timings.get("sample_cleanup"),
+        "factorization_only_time_seconds": timings.get("factorization_only"),
+        "sample_loading_time": stats.get("sample_loading_time"),
+        "sampling_extraction_time": stats.get("sampling_extraction_time"),
+        "extraction_time": stats.get("extraction_time", rsrs.get("extraction_time_ms")),
+        "sampling_time": stats.get("sampling_time"),
+        "id_times": stats.get("id_times", rsrs.get("id_times_ms")),
+        "tot_id_time": stats.get("tot_id_time"),
+        "tot_lu_time": stats.get("tot_lu_time"),
+        "lu_times": stats.get("lu_times", rsrs.get("lu_times_ms")),
+        "update_times": stats.get("update_times", rsrs.get("update_times_ms")),
+        "index_calculation": stats.get("index_calculation", rsrs.get("index_calculation_ms")),
+        "sorting_near_field": stats.get("sorting_near_field", rsrs.get("sorting_near_field_ms")),
+        "residual_calculation": stats.get("residual_calculation", rsrs.get("residual_calculation_ms")),
+        "level_effort": stats.get("level_effort", rsrs.get("level_effort")),
+        "mv_avg_time": stats.get("mv_avg_time"),
+        "matvec_benchmark_samples": 1 if estimates else None,
+        "structured_operator_mv_avg_time_ns": (
+            int(float(estimates["target_forward_matvec_seconds"]) * 1.0e9)
+            if "target_forward_matvec_seconds" in estimates else None
+        ),
+        "rsrs_operator_mv_avg_time_ns": (
+            int(float(estimates["rsrs_apply_seconds"]) * 1.0e9)
+            if "rsrs_apply_seconds" in estimates else None
+        ),
+        "run_start_rss_bytes": stats.get("run_start_rss_bytes"),
+        "max_sample_buffer_bytes": stats.get("max_sample_buffer_bytes", rsrs.get("max_sample_buffer_bytes")),
+        "max_factor_bytes": stats.get("max_factor_bytes", rsrs.get("max_factor_bytes")),
+        "max_accounted_factorization_bytes": stats.get(
+            "max_accounted_factorization_bytes", rsrs.get("max_accounted_factorization_bytes")
+        ),
+        "max_estimated_temporary_runtime_bytes": stats.get("max_estimated_temporary_runtime_bytes"),
+        "memory_snapshots": stats.get("memory_snapshots"),
+    }
+    tracked = [payload.get("tot_id_time"), payload.get("tot_lu_time"), payload.get("extraction_time")]
+    total = payload.get("total_elapsed_time_wo_sampling")
+    payload["untracked_rsrs_time"] = (
+        max(int(total) - sum(int(value) for value in tracked if value is not None), 0)
+        if total is not None else None
+    )
+    payload["report_completeness"] = "complete" if stats else "legacy_binding_partial"
+    return payload
+
+
+def _process_environment_for_rsrs(
+    environment: Mapping[str, Any], execution: Mapping[str, Any]
+) -> dict[str, str]:
+    """Return safe process defaults for Rayon-owned RSRS work.
+
+    Sampling workers receive the unmodified user environment.  The target
+    operator is raised separately on Python's main thread.
+    """
+    process_environment = {
+        str(key): str(value) for key, value in dict(environment).items()
+    }
+    process_environment["OMP_NUM_THREADS"] = str(
+        int(dict(execution).get("factorization_openmp_threads", 1))
+    )
+    return process_environment
+
+
+class _SingleBlasRsrsFactors:
+    """Keep nested native pools serial inside Rayon-parallel RSRS applies."""
+
+    def __init__(
+        self,
+        factors: Any,
+        *,
+        blas_threads: int = 1,
+        openmp_threads: int = 1,
+    ):
         self._factors = factors
         self._blas_threads = int(blas_threads)
+        self._openmp_threads = int(openmp_threads)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._factors, name)
 
     def apply(self, values, **options):
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
-            return self._factors.apply(values, **options)
+            with threadpool_limits(limits=self._openmp_threads, user_api="openmp"):
+                return self._factors.apply(values, **options)
 
     def matvec(self, values):
         return self.apply(values)
@@ -71,13 +179,21 @@ class _SingleBlasRsrsFactors:
 def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
     """Write the combined report plus focused error and solve reports."""
 
+    def write_json(path: Path, payload: Mapping[str, Any]) -> None:
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(json.dumps(payload, indent=2) + "\n")
+        temporary.replace(path)
+
     output.mkdir(parents=True, exist_ok=True)
-    (output / "rsrs_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    write_json(output / "rsrs_report.json", report)
     common = {
         key: report[key]
         for key in (
             "created_utc",
+            "updated_utc",
             "status",
+            "completed_stages",
+            "case_fingerprint",
             "cache",
             "operator",
             "sampling_operator",
@@ -85,6 +201,7 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
             "dtype",
             "sample_count",
             "configuration",
+            "diagnostics_configuration",
             "execution",
         )
         if key in report
@@ -98,9 +215,7 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
                 "error_computation"
             ),
         }
-        (output / "errors_report.json").write_text(
-            json.dumps(error_report, indent=2) + "\n"
-        )
+        write_json(output / "errors_report.json", error_report)
         print(f"[report] errors={output / 'errors_report.json'}", flush=True)
     if "rsrs" in report:
         factorization_report = {
@@ -110,20 +225,46 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
             ),
             "rsrs": report["rsrs"],
         }
-        (output / "factorization_report.json").write_text(
-            json.dumps(factorization_report, indent=2) + "\n"
-        )
+        write_json(output / "factorization_report.json", factorization_report)
         print(
             f"[report] factorization={output / 'factorization_report.json'}",
             flush=True,
         )
+        time_stats = _historical_time_stats(report)
+        if time_stats is not None:
+            write_json(output / "time_stats.json", time_stats)
+            print(f"[report] times={output / 'time_stats.json'}", flush=True)
     if "gmres" in report:
         solves_report = {**common, "gmres": report["gmres"]}
-        (output / "solves_report.json").write_text(
-            json.dumps(solves_report, indent=2) + "\n"
-        )
+        write_json(output / "solves_report.json", solves_report)
         print(f"[report] solves={output / 'solves_report.json'}", flush=True)
     print(f"[report] combined={output / 'rsrs_report.json'}", flush=True)
+
+
+def _write_case_definition(output: Path, definition: Mapping[str, Any]) -> str:
+    """Freeze the resolved runnable case and prevent mixed-result directories."""
+
+    serialized = json.dumps(definition, indent=2, sort_keys=True) + "\n"
+    fingerprint = hashlib.sha256(serialized.encode()).hexdigest()
+    output.mkdir(parents=True, exist_ok=True)
+    destination = output / "case_definition.json"
+    if destination.is_file() and destination.read_text() != serialized:
+        raise ValueError(
+            f"result directory {output} already belongs to a different case; "
+            "choose a new output directory to avoid mixing experiments"
+        )
+    temporary = output / ".case_definition.json.tmp"
+    temporary.write_text(serialized)
+    temporary.replace(destination)
+    fingerprint_path = output / "case_fingerprint.sha256"
+    temporary_fingerprint = output / ".case_fingerprint.sha256.tmp"
+    temporary_fingerprint.write_text(f"{fingerprint}  case_definition.json\n")
+    temporary_fingerprint.replace(fingerprint_path)
+    print(
+        f"[experiment] case definition={destination} fingerprint={fingerprint}",
+        flush=True,
+    )
+    return fingerprint
 
 
 def _linear_operator(operator: Any) -> LinearOperator:
@@ -165,9 +306,9 @@ def _gmres_report(
     rhs_count: int,
     seed: int,
     log_every: int = 1,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     if mode == "none":
-        return {"mode": mode, "solves": {}}
+        return {"mode": mode, "solves": {}}, {}
     if mode not in {"unpreconditioned", "preconditioned", "both"}:
         raise ValueError(f"unknown GMRES mode {mode!r}")
     if log_every < 0:
@@ -186,6 +327,11 @@ def _gmres_report(
         "tolerance": tolerance,
         "solves": {name: [] for name, _ in variants},
     }
+    solution_arrays: dict[str, np.ndarray] = {"rhs": np.asarray(rhs).copy()}
+    if factors is not None:
+        solution_arrays["direct_rsrs_inverse"] = np.empty_like(rhs)
+    for name, _ in variants:
+        solution_arrays[name] = np.empty_like(rhs)
     direct = []
     for column in range(rhs_count):
         if factors is not None:
@@ -195,6 +341,7 @@ def _gmres_report(
             )
             started = time.perf_counter()
             solution = factors.inverse_matvec(rhs[:, column])
+            solution_arrays["direct_rsrs_inverse"][:, column] = solution
             denominator = max(
                 float(np.linalg.norm(rhs[:, column])), np.finfo(float).tiny
             )
@@ -253,6 +400,7 @@ def _gmres_report(
             true_residual = float(
                 np.linalg.norm(_apply(operator, solution) - rhs[:, column]) / denominator
             )
+            solution_arrays[name][:, column] = solution
             report["solves"][name].append(
                 {
                     "rhs": column,
@@ -275,7 +423,68 @@ def _gmres_report(
         report["rel_err_approx_inv"] = [
             item["final_true_relative_residual"] for item in direct
         ]
-    return report
+    return report, solution_arrays
+
+
+def _write_solutions_h5(
+    output: Path,
+    arrays: Mapping[str, np.ndarray],
+    *,
+    metadata: Mapping[str, Any],
+) -> dict[str, str]:
+    """Atomically persist RHS and solution coefficient matrices in HDF5."""
+
+    if not arrays:
+        return {}
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError(
+            "storing solve vectors requires h5py; install rsrs-experiments with "
+            "its standard dependencies"
+        ) from exc
+    output.mkdir(parents=True, exist_ok=True)
+    destination = output / "solutions.h5"
+    temporary = output / ".solutions.h5.tmp"
+    datasets: dict[str, str] = {}
+    with h5py.File(temporary, "w") as handle:
+        handle.attrs["schema_version"] = 1
+        for key, value in metadata.items():
+            handle.attrs[str(key)] = json.dumps(value)
+        handle.create_dataset("rhs", data=np.asarray(arrays["rhs"]), chunks=True)
+        datasets["rhs"] = "/rhs"
+        group = handle.create_group("solutions")
+        for name, values in arrays.items():
+            if name == "rhs":
+                continue
+            group.create_dataset(name, data=np.asarray(values), chunks=True)
+            datasets[name] = f"/solutions/{name}"
+        handle.flush()
+    temporary.replace(destination)
+    print(f"[report] solutions={destination}", flush=True)
+    return datasets
+
+
+def _reuse_unpreconditioned_solution(
+    source: Path, arrays: dict[str, np.ndarray]
+) -> None:
+    """Copy a compatible shared unpreconditioned solution into this run."""
+
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError("reusing stored solutions requires h5py") from exc
+    with h5py.File(source, "r") as handle:
+        source_rhs = np.asarray(handle["rhs"])
+        source_solution = np.asarray(handle["solutions/unpreconditioned"])
+    if source_rhs.shape != arrays["rhs"].shape or not np.allclose(
+        source_rhs, arrays["rhs"], rtol=1.0e-13, atol=1.0e-14
+    ):
+        raise ValueError(
+            f"unpreconditioned solution source {source} uses incompatible right-hand sides"
+        )
+    arrays["unpreconditioned"] = source_solution
+    print(f"[gmres][unpreconditioned] reused solutions source={source}", flush=True)
 
 
 MAX_OPERATOR_COLUMNS = 30
@@ -440,6 +649,192 @@ def _block_spectral_norm(
     }
 
 
+def _lanczos_spectral_norm(
+    apply,
+    adjoint,
+    *,
+    dimension: int,
+    dtype: np.dtype,
+    seed: int,
+    iterations: int,
+    tolerance: float,
+    progress_label: str | None = None,
+    log_every: int = 1,
+) -> tuple[float, dict[str, Any]]:
+    """Estimate the largest singular value with ARPACK Lanczos on A* A."""
+
+    if dimension < 2:
+        unit = np.ones(dimension, dtype=dtype)
+        estimate = float(np.linalg.norm(np.asarray(apply(unit))))
+        return estimate, {
+            "iterations": 1,
+            "operator_applications": 1,
+            "converged": True,
+            "relative_tolerance": tolerance,
+            "solver": "arpack_lanczos_normal_operator",
+        }
+
+    rng = np.random.default_rng(seed)
+    initial = rng.standard_normal(dimension).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        initial += 1j * rng.standard_normal(dimension)
+    initial /= np.linalg.norm(initial)
+    applications = 0
+    latest_estimate = 0.0
+
+    def normal_matvec(vector: np.ndarray) -> np.ndarray:
+        nonlocal applications, latest_estimate
+        vector = np.asarray(vector)
+        image = np.asarray(apply(vector))
+        result = np.asarray(adjoint(image))
+        applications += 1
+        denominator = max(float(np.vdot(vector, vector).real), np.finfo(float).tiny)
+        rayleigh = max(float(np.vdot(vector, result).real) / denominator, 0.0)
+        latest_estimate = max(latest_estimate, float(np.sqrt(rayleigh)))
+        if progress_label is not None and log_every > 0 and (
+            applications == 1 or applications % log_every == 0
+        ):
+            print(
+                f"[errors][spectral] estimate={progress_label} method=lanczos "
+                f"normal_operator_application={applications} "
+                f"best_rayleigh_lower_bound={latest_estimate:.6e}",
+                flush=True,
+            )
+        return result
+
+    normal = LinearOperator(
+        (dimension, dimension),
+        matvec=normal_matvec,
+        dtype=dtype,
+    )
+    converged = True
+    try:
+        eigenvalues = eigsh(
+            normal,
+            k=1,
+            which="LA",
+            tol=max(float(tolerance), 0.0),
+            maxiter=max(int(iterations), 1),
+            v0=initial,
+            return_eigenvectors=False,
+        )
+        estimate = float(np.sqrt(max(float(np.real(eigenvalues[-1])), 0.0)))
+    except ArpackNoConvergence as error:
+        converged = False
+        partial = np.asarray(error.eigenvalues)
+        estimate = (
+            float(np.sqrt(max(float(np.max(np.real(partial))), 0.0)))
+            if partial.size
+            else latest_estimate
+        )
+    if progress_label is not None:
+        print(
+            f"[errors][spectral] estimate={progress_label} method=lanczos "
+            f"converged={str(converged).lower()} "
+            f"normal_operator_applications={applications} value={estimate:.6e}",
+            flush=True,
+        )
+    return estimate, {
+        "iterations": applications,
+        "operator_applications": applications,
+        "converged": converged,
+        "relative_tolerance": tolerance,
+        "solver": "arpack_lanczos_normal_operator",
+    }
+
+
+def _arnoldi_spectral_norm(
+    apply,
+    adjoint,
+    *,
+    dimension: int,
+    dtype: np.dtype,
+    seed: int,
+    iterations: int,
+    tolerance: float,
+    progress_label: str | None = None,
+    log_every: int = 1,
+) -> tuple[float, dict[str, Any]]:
+    """Estimate the largest singular value with ARPACK Arnoldi on A* A."""
+
+    if dimension < 3:
+        return _lanczos_spectral_norm(
+            apply,
+            adjoint,
+            dimension=dimension,
+            dtype=dtype,
+            seed=seed,
+            iterations=iterations,
+            tolerance=tolerance,
+            progress_label=progress_label,
+            log_every=log_every,
+        )
+    rng = np.random.default_rng(seed)
+    initial = rng.standard_normal(dimension).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        initial += 1j * rng.standard_normal(dimension)
+    initial /= np.linalg.norm(initial)
+    applications = 0
+    latest_estimate = 0.0
+
+    def normal_matvec(vector: np.ndarray) -> np.ndarray:
+        nonlocal applications, latest_estimate
+        vector = np.asarray(vector)
+        result = np.asarray(adjoint(np.asarray(apply(vector))))
+        applications += 1
+        denominator = max(float(np.vdot(vector, vector).real), np.finfo(float).tiny)
+        rayleigh = max(float(np.vdot(vector, result).real) / denominator, 0.0)
+        latest_estimate = max(latest_estimate, float(np.sqrt(rayleigh)))
+        if progress_label is not None and log_every > 0 and (
+            applications == 1 or applications % log_every == 0
+        ):
+            print(
+                f"[errors][spectral] estimate={progress_label} method=arnoldi "
+                f"normal_operator_application={applications} "
+                f"best_rayleigh_lower_bound={latest_estimate:.6e}",
+                flush=True,
+            )
+        return result
+
+    normal = LinearOperator(
+        (dimension, dimension), matvec=normal_matvec, dtype=dtype
+    )
+    converged = True
+    try:
+        eigenvalues = eigs(
+            normal,
+            k=1,
+            which="LM",
+            tol=max(float(tolerance), 0.0),
+            maxiter=max(int(iterations), 1),
+            v0=initial,
+            return_eigenvectors=False,
+        )
+        estimate = float(np.sqrt(max(float(np.max(np.abs(eigenvalues))), 0.0)))
+    except ArpackNoConvergence as error:
+        converged = False
+        partial = np.asarray(error.eigenvalues)
+        estimate = (
+            float(np.sqrt(max(float(np.max(np.abs(partial))), 0.0)))
+            if partial.size
+            else latest_estimate
+        )
+    if progress_label is not None:
+        print(
+            f"[errors][spectral] estimate={progress_label} method=arnoldi "
+            f"converged={str(converged).lower()} "
+            f"normal_operator_applications={applications} value={estimate:.6e}",
+            flush=True,
+        )
+    return estimate, {
+        "iterations": applications,
+        "operator_applications": applications,
+        "converged": converged,
+        "relative_tolerance": tolerance,
+        "solver": "arpack_arnoldi_normal_operator",
+    }
+
+
 def _relerr(actual: np.ndarray, expected: np.ndarray, order: Any = 2) -> float:
     denominator = max(float(np.linalg.norm(expected, ord=order)), np.finfo(float).tiny)
     return float(np.linalg.norm(actual - expected, ord=order) / denominator)
@@ -485,6 +880,7 @@ def _diagnostic_cost_estimate(
     application_samples = max(int(historical.get("application_samples", 10)), 1)
     spectral = dict(spectral_options or {})
     spectral_enabled = bool(spectral.get("enabled", True))
+    spectral_method = str(spectral.get("method", "lanczos")).lower()
     iterations = max(int(spectral.get("iterations", 10)), 1) if spectral_enabled else 0
     block_size = min(
         max(int(spectral.get("block_size", 2)), 1), dimension, MAX_OPERATOR_COLUMNS
@@ -492,14 +888,16 @@ def _diagnostic_cost_estimate(
 
     # The non-spectral diagnostics use two forward probe applications,
     # one forward and two transpose historical applications, plus one known
-    # solution application. Each spectral iteration uses six forward and
-    # three adjoint block applications across the three target-dependent
-    # estimates. Early convergence can reduce this upper bound.
+    # solution application. Power iteration uses two forward and one adjoint
+    # application for each estimate and iteration. Lanczos/Arnoldi apply A*A
+    # once per Krylov step. Only three of the five estimates touch the target.
+    target_forward_per_iteration = 6 if spectral_method == "power" else 3
+    target_adjoint_per_iteration = 3
     forward_equivalent = (
         2 * max(int(probes), 1)
         + application_samples
         + 1
-        + 6 * iterations * block_size
+        + target_forward_per_iteration * iterations * block_size
     )
     adjoint_equivalent = 2 * application_samples + 3 * iterations * block_size
     target_upper_seconds = (
@@ -547,6 +945,22 @@ def _errors(
         step_timings[name] = seconds
         print(f"[errors] step={name} complete seconds={seconds:.3f}", flush=True)
 
+    def emit_result(name: str, value: float) -> float:
+        value = float(value)
+        print(f"[errors][result] {name}={value:.6e}", flush=True)
+        return value
+
+    def timed_operation(name: str, operation):
+        print(f"[errors] operation={name} starting", flush=True)
+        started = time.perf_counter()
+        value = operation()
+        print(
+            f"[errors] operation={name} complete "
+            f"seconds={time.perf_counter() - started:.3f}",
+            flush=True,
+        )
+        return value
+
     probe_started = begin_step("frobenius_probes")
     rng = np.random.default_rng(seed)
     test = rng.standard_normal((dimension, probes)).astype(dtype)
@@ -579,9 +993,22 @@ def _errors(
     metrics["norm_a_fro"] = metrics["norm_a_fro_estimate"]
     metrics["norm_apply_fro"] = metrics["norm_factor_error_fro_estimate"]
     metrics["err_solve_fro"] = metrics["inverse_residual_fro_estimate"]
+    for name in (
+        "probe_apply_relative_fro",
+        "inverse_residual_relative_fro",
+        "norm_a_fro_estimate",
+        "norm_factor_error_fro_estimate",
+        "inverse_residual_fro_estimate",
+    ):
+        emit_result(name, metrics[name])
     end_step("frobenius_probes", probe_started)
 
     application_started = begin_step("historical_application_errors")
+    print(
+        "[errors] step=historical_application_errors meaning=legacy_error_stats_compatibility "
+        "metrics=app_err_left,app_err_right,app_inv_err_left,app_inv_err_right",
+        flush=True,
+    )
     historical = dict(historical_options or {})
     app_samples = int(historical.pop("application_samples", 10))
     adjoint_samples = int(historical.pop("adjoint_samples", 8))
@@ -593,22 +1020,42 @@ def _errors(
     app_test = app_rng.standard_normal((dimension, sample_width)).astype(dtype)
     if np.issubdtype(dtype, np.complexfloating):
         app_test += 1j * app_rng.standard_normal(app_test.shape)
-    target_forward = _apply(operator, app_test)
-    factor_forward = factors.matmat(app_test)
-    target_transpose = _transpose_apply(operator, app_test)
-    factor_transpose = factors.apply(app_test, transpose=True)
-    metrics.update(
-        {
-            "app_err_left": _column_max_relative(factor_forward, target_forward),
-            "app_err_right": _column_max_relative(factor_transpose, target_transpose),
-            "app_inv_err_left": _column_max_relative(
-                factors.inverse_matmat(target_forward), app_test
-            ),
-            "app_inv_err_right": _column_max_relative(
-                _transpose_apply(operator, factors.apply(app_test, transpose=True, inverse=True)),
-                app_test,
-            ),
-        }
+    target_forward = timed_operation(
+        "historical_target_forward", lambda: _apply(operator, app_test)
+    )
+    factor_forward = timed_operation(
+        "historical_rsrs_forward", lambda: factors.matmat(app_test)
+    )
+    metrics["app_err_left"] = emit_result(
+        "app_err_left", _column_max_relative(factor_forward, target_forward)
+    )
+    target_transpose = timed_operation(
+        "historical_target_transpose", lambda: _transpose_apply(operator, app_test)
+    )
+    factor_transpose = timed_operation(
+        "historical_rsrs_transpose",
+        lambda: factors.apply(app_test, transpose=True),
+    )
+    metrics["app_err_right"] = emit_result(
+        "app_err_right", _column_max_relative(factor_transpose, target_transpose)
+    )
+    inverse_left = timed_operation(
+        "historical_rsrs_inverse_on_target_forward",
+        lambda: factors.inverse_matmat(target_forward),
+    )
+    metrics["app_inv_err_left"] = emit_result(
+        "app_inv_err_left", _column_max_relative(inverse_left, app_test)
+    )
+    inverse_transpose = timed_operation(
+        "historical_rsrs_inverse_transpose",
+        lambda: factors.apply(app_test, transpose=True, inverse=True),
+    )
+    inverse_right = timed_operation(
+        "historical_target_transpose_on_rsrs_inverse_transpose",
+        lambda: _transpose_apply(operator, inverse_transpose),
+    )
+    metrics["app_inv_err_right"] = emit_result(
+        "app_inv_err_right", _column_max_relative(inverse_right, app_test)
     )
     end_step("historical_application_errors", application_started)
 
@@ -622,16 +1069,34 @@ def _errors(
     inverse_adjoint = lambda x: factors.apply(
         x, transpose=True, conjugate=True, inverse=True
     )
-    metrics["adjoint_consistency_error"] = _adjoint_consistency(
-        factors.matmat, factor_adjoint, adjoint_test
+    metrics["adjoint_consistency_error"] = emit_result(
+        "adjoint_consistency_error",
+        timed_operation(
+            "rsrs_adjoint_consistency",
+            lambda: _adjoint_consistency(
+                factors.matmat, factor_adjoint, adjoint_test
+            ),
+        ),
     )
-    metrics["adjoint_consistency_error_inv"] = _adjoint_consistency(
-        factors.inverse_matmat, inverse_adjoint, adjoint_test
+    metrics["adjoint_consistency_error_inv"] = emit_result(
+        "adjoint_consistency_error_inv",
+        timed_operation(
+            "rsrs_inverse_adjoint_consistency",
+            lambda: _adjoint_consistency(
+                factors.inverse_matmat, inverse_adjoint, adjoint_test
+            ),
+        ),
     )
     self_test = adjoint_test[:, :adjoint_width]
-    self_forward = factors.matmat(self_test)
-    metrics["self_adjoint_apply_error"] = _column_max_relative(
-        factor_adjoint(self_test), self_forward
+    self_forward = timed_operation(
+        "rsrs_forward_for_self_adjoint_check", lambda: factors.matmat(self_test)
+    )
+    self_adjoint = timed_operation(
+        "rsrs_adjoint_for_self_adjoint_check", lambda: factor_adjoint(self_test)
+    )
+    metrics["self_adjoint_apply_error"] = emit_result(
+        "self_adjoint_apply_error",
+        _column_max_relative(self_adjoint, self_forward),
     )
     end_step("adjoint_consistency", adjoint_started)
 
@@ -640,9 +1105,14 @@ def _errors(
     solve_started = begin_step("known_solution_check")
     solve_rng = np.random.default_rng(historical_seed + 2)
     known_solution = solve_rng.standard_normal(dimension).astype(dtype)
-    known_rhs = _apply(operator, known_solution)
-    metrics["solve_error_rhs"] = _relerr(
-        factors.inverse_matvec(known_rhs), known_solution
+    known_rhs = timed_operation(
+        "known_solution_target_forward", lambda: _apply(operator, known_solution)
+    )
+    recovered_solution = timed_operation(
+        "known_solution_rsrs_inverse", lambda: factors.inverse_matvec(known_rhs)
+    )
+    metrics["solve_error_rhs"] = emit_result(
+        "solve_error_rhs", _relerr(recovered_solution, known_solution)
     )
     end_step("known_solution_check", solve_started)
 
@@ -679,24 +1149,60 @@ def _errors(
                 "condition_target_via_rsrs_estimate_2": norm_a * norm_inverse,
             }
         )
+        for name in (
+            "condition_number_2",
+            "norm_a_2",
+            "norm_factor_error_2",
+            "factor_relative_2",
+            "factor_relative_fro",
+            "solve_relative_fro",
+            "inverse_residual_2",
+            "norm_rsrs_2",
+            "norm_rsrs_inverse_2",
+            "condition_rsrs_estimate_2",
+            "condition_target_via_rsrs_estimate_2",
+        ):
+            emit_result(name, metrics[name])
         estimator_report = {"method": "exact_dense"}
         end_step("exact_dense_spectral_errors", dense_started)
     else:
         settings = dict(spectral_options or {})
         enabled = bool(settings.pop("enabled", True))
+        method = str(settings.pop("method", "lanczos")).lower()
+        if method not in {"power", "arnoldi", "lanczos"}:
+            raise ValueError(
+                "spectral method must be one of 'power', 'arnoldi', or 'lanczos'"
+            )
         iterations = int(settings.pop("iterations", 10))
         block_size = int(settings.pop("block_size", 2))
         tolerance = float(settings.pop("tolerance", 1.0e-3))
         spectral_seed = int(settings.pop("seed", seed + 1000))
+        log_every = int(settings.pop("log_every", 1))
+        if iterations < 1:
+            raise ValueError("spectral iterations must be positive")
+        if tolerance < 0.0:
+            raise ValueError("spectral tolerance must be nonnegative")
+        if log_every < 0:
+            raise ValueError("spectral log_every must be nonnegative")
         if settings:
             raise ValueError(f"unknown spectral-error options: {sorted(settings)}")
         estimator_report = {
-            "method": "block_power_normal_operator" if enabled else "disabled",
+            "method": (
+                {
+                    "power": "block_power_normal_operator",
+                    "arnoldi": "arpack_arnoldi_normal_operator",
+                    "lanczos": "arpack_lanczos_normal_operator",
+                }[method]
+                if enabled
+                else "disabled"
+            ),
             "configuration": {
+                "method": method,
                 "iterations": iterations,
                 "block_size": block_size,
                 "tolerance": tolerance,
                 "seed": spectral_seed,
+                "log_every": log_every,
             },
             "estimates": {},
         }
@@ -704,21 +1210,31 @@ def _errors(
             def estimate(name, forward, adjoint, offset):
                 print(
                     f"[errors][spectral] estimate={name} starting "
-                    f"iterations={iterations} block_size={min(block_size, MAX_OPERATOR_COLUMNS)}",
+                    f"method={method} max_iterations={iterations} tolerance={tolerance:.3e} "
+                    f"block_size={min(block_size, MAX_OPERATOR_COLUMNS) if method == 'power' else 1}",
                     flush=True,
                 )
                 started = time.perf_counter()
-                value, details = _block_spectral_norm(
-                    forward,
-                    adjoint,
-                    dimension=dimension,
-                    dtype=dtype,
-                    seed=spectral_seed + offset,
-                    iterations=iterations,
-                    block_size=block_size,
-                    tolerance=tolerance,
-                    progress_label=name,
-                )
+                common = {
+                    "dimension": dimension,
+                    "dtype": dtype,
+                    "seed": spectral_seed + offset,
+                    "iterations": iterations,
+                    "tolerance": tolerance,
+                    "progress_label": name,
+                }
+                if method == "power":
+                    value, details = _block_spectral_norm(
+                        forward, adjoint, block_size=block_size, **common
+                    )
+                elif method == "arnoldi":
+                    value, details = _arnoldi_spectral_norm(
+                        forward, adjoint, log_every=log_every, **common
+                    )
+                else:
+                    value, details = _lanczos_spectral_norm(
+                        forward, adjoint, log_every=log_every, **common
+                    )
                 details["seconds"] = time.perf_counter() - started
                 step_timings[f"spectral_{name}"] = details["seconds"]
                 estimator_report["estimates"][name] = details
@@ -764,6 +1280,17 @@ def _errors(
                     "condition_target_via_rsrs_estimate_2": norm_a * norm_inverse,
                 }
             )
+            for name in (
+                "norm_a_2",
+                "norm_factor_error_2",
+                "factor_relative_2",
+                "inverse_residual_2",
+                "norm_rsrs_2",
+                "norm_rsrs_inverse_2",
+                "condition_rsrs_estimate_2",
+                "condition_target_via_rsrs_estimate_2",
+            ):
+                emit_result(name, metrics[name])
     if "condition_rsrs_estimate_2" in metrics:
         metrics["cond_rsrs_estimate"] = metrics["condition_rsrs_estimate_2"]
     estimator_report["step_timings_seconds"] = step_timings
@@ -784,6 +1311,11 @@ def run_rsrs(
     spectral_options: Mapping[str, Any] | None = None,
     historical_options: Mapping[str, Any] | None = None,
     execution_options: Mapping[str, Any] | None = None,
+    environment_options: Mapping[str, Any] | None = None,
+    case_definition: Mapping[str, Any] | None = None,
+    case_fingerprint: str | None = None,
+    catalog_path: Path | None = None,
+    sample_limit: int | None = None,
 ) -> RsrsRunResult:
     from bempp_rsrs import InsufficientSamplesError, RsrsOptions, RsrsSession
     from so_kernels import create_operator
@@ -839,28 +1371,99 @@ def run_rsrs(
             raise ValueError(
                 "target and sampling operators do not use the same ordered geometry"
             )
+    available_sample_count = int(manifest["sample_count"])
+    if sample_limit is not None:
+        sample_limit = int(sample_limit)
+        if sample_limit < 1:
+            raise ValueError("sampling.load_count must be positive")
+        if sample_limit > available_sample_count:
+            raise ValueError(
+                f"sampling.load_count={sample_limit} exceeds cache row count "
+                f"{available_sample_count}"
+            )
+    loaded_sample_count = min(available_sample_count, sample_limit or available_sample_count)
     print(
         f"[experiment] loading samples cache={cache.path} "
-        f"count={manifest['sample_count']}",
+        f"available={available_sample_count} selected={loaded_sample_count}",
         flush=True,
     )
-    samples = cache.sample_bundle()
+    samples = cache.sample_bundle(max_rows=loaded_sample_count)
     execution = dict(execution_options or {})
-    factorization_blas_threads = int(
-        execution.pop("factorization_blas_threads", 1)
+    # RSRS factorization deliberately uses one BLAS thread.  Rayon owns the
+    # parallelism here; BLAS thread counts are process-global on most
+    # backends, so calibrated per-factorization values can oversubscribe or
+    # race with the per-level Rayon pools.  Keep accepting the old options so
+    # existing case JSON remains readable, but do not apply calibration.
+    requested_blas_threads = int(execution.pop("factorization_blas_threads", 1))
+    if requested_blas_threads != 1:
+        print(
+            "[experiment] ignoring factorization_blas_threads="
+            f"{requested_blas_threads}; RSRS factorization uses BLAS=1",
+            flush=True,
+        )
+    factorization_blas_threads = 1
+    deprecated_thread_policy = str(
+        execution.pop("factorization_thread_policy", "fixed")
+    ).lower()
+    for deprecated_key in (
+        "calibration_profile",
+        "calibration_kernel",
+        "calibration_size",
+        "allow_unverified_backend",
+    ):
+        execution.pop(deprecated_key, None)
+    if deprecated_thread_policy != "fixed":
+        print(
+            "[experiment] ignoring factorization_thread_policy="
+            f"{deprecated_thread_policy!r}; RSRS factorization uses fixed BLAS=1",
+            flush=True,
+        )
+    factorization_openmp_threads = int(
+        execution.pop("factorization_openmp_threads", 1)
     )
     rsrs_apply_blas_threads = int(execution.pop("rsrs_apply_blas_threads", 1))
-    if factorization_blas_threads < 1 or rsrs_apply_blas_threads < 1:
-        raise ValueError("RSRS BLAS thread counts must be positive")
+    rsrs_apply_openmp_threads = int(
+        execution.pop("rsrs_apply_openmp_threads", 1)
+    )
+    environment_options = dict(environment_options or {})
+    target_openmp_value = execution.pop(
+        "target_openmp_threads", environment_options.get("OMP_NUM_THREADS")
+    )
+    target_numba_value = execution.pop(
+        "target_numba_threads",
+        environment_options.get("NUMBA_NUM_THREADS", target_openmp_value),
+    )
+    target_openmp_threads = (
+        None if target_openmp_value is None else int(target_openmp_value)
+    )
+    target_numba_threads = (
+        None if target_numba_value is None else int(target_numba_value)
+    )
+    thread_counts = (
+        factorization_blas_threads,
+        factorization_openmp_threads,
+        rsrs_apply_blas_threads,
+        rsrs_apply_openmp_threads,
+    )
+    if any(value < 1 for value in thread_counts):
+        raise ValueError("RSRS nested thread counts must be positive")
+    if target_openmp_threads is not None and target_openmp_threads < 1:
+        raise ValueError("target_openmp_threads must be positive")
+    if target_numba_threads is not None and target_numba_threads < 1:
+        raise ValueError("target_numba_threads must be positive")
     if execution:
         raise ValueError(f"unknown execution options: {sorted(execution)}")
     print(
         "[experiment] starting RSRS factorization "
         f"rayon_threads={options.threads.factorization_threads} "
-        f"blas_threads={factorization_blas_threads}",
+        f"blas_threads={factorization_blas_threads} "
+        f"openmp_threads={factorization_openmp_threads}",
         flush=True,
     )
     started = time.perf_counter()
+    sample_handoff_seconds = None
+    sample_cleanup_seconds = None
+    factorization_only_seconds = None
     try:
         # RSRS owns its Rayon pool through ``factorization_threads``. Limit
         # BLAS/OpenMP libraries only for this section, then restore their
@@ -868,7 +1471,29 @@ def run_rsrs(
         with threadpool_limits(
             limits=factorization_blas_threads, user_api="blas"
         ):
-            factors = session.factorize(samples)
+            with threadpool_limits(
+                limits=factorization_openmp_threads, user_api="openmp"
+            ):
+                handoff_started = time.perf_counter()
+                session.add_samples(samples)
+                sample_handoff_seconds = time.perf_counter() - handoff_started
+
+                cleanup_started = time.perf_counter()
+                del samples
+                gc.collect()
+                sample_cleanup_seconds = time.perf_counter() - cleanup_started
+                print(
+                    "[experiment] sample handoff complete; released Python buffers "
+                    f"handoff_seconds={sample_handoff_seconds:.3f} "
+                    f"cleanup_seconds={sample_cleanup_seconds:.3f}",
+                    flush=True,
+                )
+
+                factorization_started = time.perf_counter()
+                factors = session.factorize()
+                factorization_only_seconds = (
+                    time.perf_counter() - factorization_started
+                )
     except InsufficientSamplesError as error:
         print(
             "[experiment] RSRS stopped: insufficient samples "
@@ -881,19 +1506,103 @@ def run_rsrs(
             "cache": str(cache.path),
             "sample_request": vars(error.request),
             "factorization_seconds": time.perf_counter() - started,
+            "sample_handoff_seconds": sample_handoff_seconds,
+            "sample_cleanup_seconds": sample_cleanup_seconds,
+            "factorization_only_seconds": factorization_only_seconds,
         }
         output.mkdir(parents=True, exist_ok=True)
         (output / "rsrs_report.json").write_text(json.dumps(report, indent=2) + "\n")
         raise
     factorization_seconds = time.perf_counter() - started
     diagnostic_factors = _SingleBlasRsrsFactors(
-        factors, blas_threads=rsrs_apply_blas_threads
+        factors,
+        blas_threads=rsrs_apply_blas_threads,
+        openmp_threads=rsrs_apply_openmp_threads,
     )
+    target_openmp_limiter = None
+    if target_openmp_threads is not None:
+        target_openmp_limiter = threadpool_limits(
+            limits=target_openmp_threads, user_api="openmp"
+        )
+    if target_numba_threads is not None:
+        try:
+            import numba
+
+            numba.set_num_threads(target_numba_threads)
+        except ImportError:
+            pass
     print(
-        f"[experiment] RSRS factorization complete seconds={factorization_seconds:.3f}",
+        "[experiment] target operator threading "
+        f"openmp_threads={target_openmp_threads or 'inherited'} "
+        f"numba_threads={target_numba_threads or 'inherited'} "
+        f"rayon_threads={os.environ.get('RAYON_NUM_THREADS', 'inherited')}",
         flush=True,
     )
-    gmres_options = dict(gmres_options or {})
+    print(
+        "[experiment] RSRS factorization complete "
+        f"total_seconds={factorization_seconds:.3f} "
+        f"factorization_only_seconds={factorization_only_seconds:.3f}",
+        flush=True,
+    )
+    gmres_configuration = dict(gmres_options or {})
+    spectral_configuration = dict(spectral_options or {})
+    historical_configuration = dict(historical_options or {})
+    report = {
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
+        "case_fingerprint": case_fingerprint,
+        "status": "factorization_complete",
+        "completed_stages": ["factorization"],
+        "cache": str(cache.path),
+        "operator": target_operator_spec,
+        "sampling_operator": reported_sampling_operator_spec,
+        "dimension": factors.dimension,
+        "dtype": str(factors.dtype),
+        "sample_count": loaded_sample_count,
+        "available_sample_count": available_sample_count,
+        "configuration": options.to_mapping(),
+        "diagnostics_configuration": {
+            "error_probes": error_probes,
+            "error_seed": error_seed,
+            "gmres": gmres_configuration,
+            "spectral": spectral_configuration,
+            "historical_errors": historical_configuration,
+        },
+        "execution": {
+            "factorization_thread_policy": "fixed_blas_one",
+            "calibration": {
+                "policy": "disabled_for_rsrs_factorization",
+                "applied": False,
+            },
+            "factorization_blas_threads": factorization_blas_threads,
+            "factorization_openmp_threads": factorization_openmp_threads,
+            "rsrs_apply_blas_threads": rsrs_apply_blas_threads,
+            "rsrs_apply_openmp_threads": rsrs_apply_openmp_threads,
+            "target_openmp_threads": target_openmp_threads,
+            "target_numba_threads": target_numba_threads,
+        },
+        "rsrs": factors.report,
+        "timings_seconds": {
+            # Retain the original aggregate field for report compatibility.
+            "factorization": factorization_seconds,
+            "sample_handoff": sample_handoff_seconds,
+            "sample_cleanup": sample_cleanup_seconds,
+            "factorization_only": factorization_only_seconds,
+        },
+    }
+
+    def persist_report() -> None:
+        _write_report_files(output, report)
+        if case_definition is not None and case_fingerprint and catalog_path is not None:
+            update_catalog(catalog_path, case_definition, report)
+
+    persist_report()
+    print(
+        f"[experiment] progressive report saved stage=factorization output={output}",
+        flush=True,
+    )
+
+    gmres_options = dict(gmres_configuration)
     print(
         "[experiment] starting early approximate-inverse and GMRES checks "
         f"rsrs_apply_rayon_threads={options.threads.apply_threads} "
@@ -901,7 +1610,8 @@ def run_rsrs(
         flush=True,
     )
     gmres_started = time.perf_counter()
-    gmres_result = _gmres_report(
+    reuse_unpreconditioned = gmres_options.pop("reuse_unpreconditioned_from", None)
+    gmres_result, solution_arrays = _gmres_report(
         operator,
         diagnostic_factors,
         mode=str(gmres_options.pop("mode", "none")),
@@ -914,10 +1624,42 @@ def run_rsrs(
     )
     if gmres_options:
         raise ValueError(f"unknown GMRES options: {sorted(gmres_options)}")
+    if reuse_unpreconditioned:
+        _reuse_unpreconditioned_solution(
+            Path(reuse_unpreconditioned), solution_arrays
+        )
+        gmres_result["reused_unpreconditioned_from"] = str(reuse_unpreconditioned)
+    solution_datasets = _write_solutions_h5(
+        output,
+        solution_arrays,
+        metadata={
+            "case_fingerprint": report["case_fingerprint"],
+            "operator": target_operator_spec,
+            "sampling_operator": reported_sampling_operator_spec,
+            "gmres_configuration": gmres_configuration,
+        },
+    )
+    if solution_datasets:
+        gmres_result["solutions_file"] = "solutions.h5"
+        gmres_result["solution_datasets"] = solution_datasets
     gmres_seconds = time.perf_counter() - gmres_started
     print(
         f"[experiment] approximate-inverse and GMRES checks complete "
         f"seconds={gmres_seconds:.3f}",
+        flush=True,
+    )
+    report.update(
+        {
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "solves_complete",
+            "completed_stages": ["factorization", "gmres"],
+            "gmres": gmres_result,
+        }
+    )
+    report["timings_seconds"]["gmres"] = gmres_seconds
+    persist_report()
+    print(
+        f"[experiment] progressive report saved stage=gmres output={output}",
         flush=True,
     )
     diagnostic_cost_estimate = _diagnostic_cost_estimate(
@@ -946,56 +1688,82 @@ def run_rsrs(
         spectral_options=spectral_options,
         historical_options=historical_options,
     )
-    errors["tot_num_samples"] = int(manifest["sample_count"])
+    errors["tot_num_samples"] = int(
+        factors.report.get("max_active_samples_used", factors.report.get("active_samples", 0))
+    )
+    errors["max_active_samples_used"] = errors["tot_num_samples"]
+    errors["loaded_sample_count"] = loaded_sample_count
     errors["residual_size"] = int(factors.report.get("residual_size", 0))
     error_seconds = time.perf_counter() - error_started
-    for name, value in errors.items():
-        if isinstance(value, (int, float, np.integer, np.floating)):
-            print(f"[errors][result] {name}={value:.6e}", flush=True)
+    print(
+        f"[errors][result] tot_num_samples={errors['tot_num_samples']}\n"
+        f"[errors][result] loaded_sample_count={errors['loaded_sample_count']}\n"
+        f"[errors][result] residual_size={errors['residual_size']}",
+        flush=True,
+    )
     print(
         f"[experiment] error diagnostics complete seconds={error_seconds:.3f}",
         flush=True,
     )
-    report = {
-        "created_utc": datetime.now(timezone.utc).isoformat(),
-        "status": "complete",
-        "cache": str(cache.path),
-        "operator": target_operator_spec,
-        "sampling_operator": reported_sampling_operator_spec,
-        "dimension": factors.dimension,
-        "dtype": str(factors.dtype),
-        "sample_count": manifest["sample_count"],
-        "configuration": options.to_mapping(),
-        "execution": {
-            "factorization_blas_threads": factorization_blas_threads,
-            "rsrs_apply_blas_threads": rsrs_apply_blas_threads,
-        },
-        "rsrs": factors.report,
-        "timings_seconds": {
-            "factorization": factorization_seconds,
-            "gmres": gmres_seconds,
-            "error_computation": error_seconds,
-        },
-        "errors": errors,
-        "error_estimation": error_estimation,
-        "diagnostic_cost_estimate": diagnostic_cost_estimate,
-        "gmres": gmres_result,
-    }
-    _write_report_files(output, report)
+    report.update(
+        {
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "complete",
+            "completed_stages": ["factorization", "gmres", "errors"],
+            "errors": errors,
+            "error_estimation": error_estimation,
+            "diagnostic_cost_estimate": diagnostic_cost_estimate,
+        }
+    )
+    report["timings_seconds"]["error_computation"] = error_seconds
+    persist_report()
+    if target_openmp_limiter is not None:
+        target_openmp_limiter.restore_original_limits()
     return RsrsRunResult(diagnostic_factors, report)
 
 
 def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     """Execute one complete Python-owned experiment definition."""
-    from so_kernels import create_operator
-
     definition = dict(case)
     environment = {
         str(key): str(value) for key, value in dict(definition.get("environment", {})).items()
     }
+    execution = dict(definition.get("execution", {}))
+    process_environment = _process_environment_for_rsrs(environment, execution)
+    # OpenMP's thread-count control is task-local.  Calling omp_set_num_threads(1)
+    # on Python's main thread does not constrain OpenMP regions entered later by
+    # newly-created Rayon workers.  Keep their process-wide default serial and
+    # raise the target operator to target_openmp_threads only on Python's main
+    # thread after factorisation.  Sampling workers still receive the original
+    # user environment below.
+    # Apply backend thread settings before importing/constructing an operator.
+    # ExaFMM/OpenMP, Numba and Rayon commonly initialise their global pools on
+    # first import or first use, after which changing only os.environ is late.
+    for key, value in process_environment.items():
+        os.environ[key] = value
+    from so_kernels import create_operator
+
     operator_spec = dict(definition["operator"])
     sampling_operator_spec = dict(definition.get("sampling_operator", operator_spec))
     output = Path(definition["output"])
+    catalog_value = definition.get("catalog")
+    catalog_path = Path(catalog_value) if catalog_value else default_catalog_path(output)
+    definition["catalog"] = str(catalog_path)
+    case_fingerprint = _write_case_definition(output, definition)
+    now = datetime.now(timezone.utc).isoformat()
+    update_catalog(
+        catalog_path,
+        definition,
+        {
+            "case_fingerprint": case_fingerprint,
+            "created_utc": now,
+            "updated_utc": now,
+            "status": "started",
+            "completed_stages": [],
+            "operator": operator_spec,
+            "sampling_operator": sampling_operator_spec,
+        },
+    )
     diagnostics = dict(definition.get("diagnostics", {}))
     gmres_options = dict(diagnostics.pop("gmres", {}))
     spectral_options = dict(diagnostics.pop("spectral", {}))
@@ -1003,7 +1771,7 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     gmres_mode = str(gmres_options.get("mode", "none"))
     if gmres_mode == "unpreconditioned":
         operator = create_operator(operator_spec)
-        gmres_result = _gmres_report(
+        gmres_result, solution_arrays = _gmres_report(
             operator,
             None,
             mode=gmres_mode,
@@ -1014,13 +1782,30 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
             seed=int(gmres_options.get("seed", 1701)),
             log_every=int(gmres_options.get("log_every", 1)),
         )
+        solution_datasets = _write_solutions_h5(
+            output,
+            solution_arrays,
+            metadata={
+                "case_fingerprint": case_fingerprint,
+                "operator": operator_spec,
+                "gmres_configuration": gmres_options,
+            },
+        )
+        if solution_datasets:
+            gmres_result["solutions_file"] = "solutions.h5"
+            gmres_result["solution_datasets"] = solution_datasets
         report = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
             "status": "complete",
+            "completed_stages": ["gmres"],
+            "case_fingerprint": case_fingerprint,
             "operator": operator_spec,
+            "sampling_operator": sampling_operator_spec,
             "gmres": gmres_result,
         }
         _write_report_files(output, report)
+        update_catalog(catalog_path, definition, report)
         return report
 
     sampling = dict(definition.get("sampling", {}))
@@ -1029,6 +1814,9 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     sampling_workers = int(sampling.pop("workers", 1))
     sampling_batch_size = int(sampling.pop("batch_size", 10))
     sampling_seed = int(sampling.pop("seed", 0))
+    sampling_test_distribution = str(sampling.pop("test_distribution", "auto"))
+    sampling_sparse_inverse_density = int(sampling.pop("sparse_inverse_density", 8))
+    sampling_generator_version = int(sampling.pop("generator_version", 2))
     sampling_symmetry = str(sampling.pop("symmetry", "auto"))
     sampling_validation = str(sampling.pop("validation", "none"))
     sampling_validation_workers = sampling.pop("validation_workers", None)
@@ -1038,6 +1826,10 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     sampling_validation_tolerance = float(
         sampling.pop("validation_tolerance", 5.0e-4)
     )
+    store_test_matrices = bool(sampling.pop("store_test_matrices", False))
+    sampling_workspace = sampling.pop("workspace", None)
+    load_count_value = sampling.pop("load_count", None)
+    sample_limit = None if load_count_value is None else int(load_count_value)
     cache_value = definition.get("sample_cache")
     temporary_cache = None
     if target > 0 and not save_samples:
@@ -1061,11 +1853,16 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
                     workers=sampling_workers,
                     batch_size=sampling_batch_size,
                     seed=sampling_seed,
+                    test_distribution=sampling_test_distribution,
+                    sparse_inverse_density=sampling_sparse_inverse_density,
+                    generator_version=sampling_generator_version,
                     symmetry=sampling_symmetry,
                     validation=sampling_validation,
                     validation_workers=sampling_validation_workers,
                     validation_batch_size=sampling_validation_batch_size,
                     validation_tolerance=sampling_validation_tolerance,
+                    store_test_matrices=store_test_matrices,
+                    workspace=None if sampling_workspace is None else Path(sampling_workspace),
                     environment=environment,
                 )
             )
@@ -1083,6 +1880,11 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
             spectral_options=spectral_options,
             historical_options=historical_options,
             execution_options=definition.get("execution", {}),
+            environment_options=environment,
+            case_definition=definition,
+            case_fingerprint=case_fingerprint,
+            catalog_path=catalog_path,
+            sample_limit=sample_limit,
         )
     finally:
         if temporary_cache is not None:

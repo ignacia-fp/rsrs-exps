@@ -1,0 +1,19 @@
+FROM rust:1.100-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential \
+       pkg-config \
+       libhdf5-dev \
+       libopenblas-dev \
+       liblapack-dev \
+       libopenmpi-dev \
+       clang \
+       libclang-dev \
+       time \
+       ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
