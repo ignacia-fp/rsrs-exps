@@ -11,6 +11,12 @@ LOCAL_BEMPP_DIR="${LOCAL_BEMPP_DIR:-$WORKSPACE/external/bempp-cl}"
 LOCAL_KIFMM_DIR="${LOCAL_KIFMM_DIR:-$WORKSPACE/external/kifmm-for-rsrs}"
 RSRS_ROOT="${RSRS_ROOT:-$WORKSPACE/../rsrs}"
 SO_KERNELS_ROOT="${SO_KERNELS_ROOT:-$WORKSPACE/../so-kernels}"
+AUTO_FETCH_REPOS="${AUTO_FETCH_REPOS:-1}"
+RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
+RSRS_REPO_REF="${RSRS_REPO_REF:-modular-rsrs}"
+SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
+SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
+INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
 BUILD_RSRS_EXTENSION="${BUILD_RSRS_EXTENSION:-1}"
 EXAFMM_PREFIX="${EXAFMM_PREFIX:-$DEPS_DIR/exafmm-prefix}"
 PYTHON_BIN="${PYTHON_BIN:-}"
@@ -46,6 +52,7 @@ echo "[setup] Using LOCAL_BEMPP_DIR=$LOCAL_BEMPP_DIR"
 echo "[setup] Using LOCAL_KIFMM_DIR=$LOCAL_KIFMM_DIR"
 echo "[setup] RSRS_ROOT=$RSRS_ROOT"
 echo "[setup] SO_KERNELS_ROOT=$SO_KERNELS_ROOT"
+echo "[setup] AUTO_FETCH_REPOS=$AUTO_FETCH_REPOS"
 echo "[setup] BUILD_RSRS_EXTENSION=$BUILD_RSRS_EXTENSION"
 echo "[setup] Using EXAFMM_PREFIX=$EXAFMM_PREFIX"
 echo "[setup] Using PYTHON_BIN=$PYTHON_BIN"
@@ -55,6 +62,41 @@ echo "[setup] RSRS_BLAS_LIB_DIR=${RSRS_BLAS_LIB_DIR:-system default}"
 mkdir -p "$DEPS_DIR"
 cd "$WORKSPACE"
 echo "[setup] pwd after cd: $(pwd)"
+
+ensure_git_checkout() {
+  local path="$1" url="$2" ref="$3" label="$4"
+  if [ -d "$path/.git" ] || [ -f "$path/.git" ]; then
+    echo "[setup] Using existing $label at $path"
+    return 0
+  fi
+  if [ "$AUTO_FETCH_REPOS" != "1" ]; then
+    return 1
+  fi
+  echo "[setup] Fetching $label at $ref into $path"
+  mkdir -p "$(dirname "$path")"
+  git clone --filter=blob:none --branch "$ref" "$url" "$path"
+}
+
+if [ "$INIT_SUBMODULES" = "1" ] && [ -f "$REPO_ROOT/.gitmodules" ]; then
+  echo "[setup] Initialising repository submodules"
+  git -C "$REPO_ROOT" submodule update --init --recursive
+fi
+
+# RSRS and so-kernels are sibling repositories during development.  For a
+# fresh cluster checkout, place them in the ignored dependency directory so
+# the user only needs to clone rsrs-exps itself.
+if [ ! -e "$RSRS_ROOT/bindings/python/pyproject.toml" ]; then
+  fetched_rsrs="$DEPS_DIR/src/rsrs"
+  if ensure_git_checkout "$fetched_rsrs" "$RSRS_REPO_URL" "$RSRS_REPO_REF" "RSRS"; then
+    RSRS_ROOT="$fetched_rsrs"
+  fi
+fi
+if [ ! -e "$SO_KERNELS_ROOT/pyproject.toml" ]; then
+  fetched_so_kernels="$DEPS_DIR/src/so-kernels"
+  if ensure_git_checkout "$fetched_so_kernels" "$SO_KERNELS_REPO_URL" "$SO_KERNELS_REPO_REF" "so-kernels"; then
+    SO_KERNELS_ROOT="$fetched_so_kernels"
+  fi
+fi
 
 cpu_count() {
   if command -v nproc >/dev/null 2>&1; then
@@ -381,6 +423,16 @@ else
   echo "[setup] Skipping exafmm-t setup on this platform."
   echo "[setup] ExaFMM is not supported on macOS hosts; use KiFMM, dense assembly, or Docker/linux for ExaFMM runs."
 fi
+
+# ---- Python runtime dependencies ----
+# The local RSRS and so-kernels installs intentionally use --no-deps so they
+# cannot replace the checked-out native extensions with remote wheels. Install
+# the experiment-layer dependencies explicitly here instead.
+echo "[setup] Installing Python runtime dependencies"
+uv pip install \
+  "numpy>=1.26,<3" \
+  "scipy>=1.11,<2" \
+  "threadpoolctl>=3.5,<4"
 
 # ---- h5py (build from source against system HDF5) ----
 if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.h5py_installed.ok" ]; then

@@ -50,6 +50,21 @@ For development, install the sibling repositories (`../rsrs` and
 optional `external/` tree is retained only for reproducible legacy fixtures;
 new cases do not import it.
 
+On a cluster, `scripts/setup_local.sh` can bootstrap a fresh checkout. By
+default it initializes the external submodules and clones RSRS at the
+`modular-rsrs` branch and so-kernels at `main` into the ignored `.deps/src/`
+directory when sibling checkouts are not present:
+
+```bash
+bash scripts/setup_local.sh --python python3.10
+source .venv/bin/activate
+source .rsrs-env.sh
+```
+
+Set `AUTO_FETCH_REPOS=0` for an offline installation, or set `RSRS_ROOT` and
+`SO_KERNELS_ROOT` to existing checkouts. The RSRS package dependency is pinned
+to the tested modular refactoring commit.
+
 ## Create experiments
 
 Copy `configs/experiment_bundle_template.json`, fill in its `DEFAULTS`,
