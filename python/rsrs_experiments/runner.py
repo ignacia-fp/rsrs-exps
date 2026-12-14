@@ -28,6 +28,91 @@ class RsrsRunResult:
     report: dict[str, Any]
 
 
+class OperatorCache:
+    """Reuse immutable physical operators across parameter sweeps in one process."""
+
+    def __init__(self) -> None:
+        self._values: dict[str, Any] = {}
+
+    @staticmethod
+    def _key(spec: Mapping[str, Any]) -> str:
+        return json.dumps(spec, sort_keys=True, separators=(",", ":"), default=str)
+
+    def get(self, spec: Mapping[str, Any], factory: Any) -> Any:
+        key = self._key(spec)
+        if key not in self._values:
+            self._values[key] = factory(dict(spec))
+            print(f"[experiment] constructed operator cache_key={key}", flush=True)
+        else:
+            print(f"[experiment] reusing operator cache_key={key}", flush=True)
+        return self._values[key]
+
+
+class _OptionsView:
+    """Attribute view retained for the Python diagnostics' legacy accesses."""
+
+    def __init__(self, value: Mapping[str, Any]):
+        self._value = dict(value)
+        for key, item in self._value.items():
+            setattr(self, key, _OptionsView(item) if isinstance(item, Mapping) else item)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return self._value
+
+
+def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], _OptionsView]:
+    """Translate the long-lived experiment JSON into native RSRS JSON.
+
+    The experiment format intentionally remains stable for old case files.  The
+    native crate has a typed, nested configuration; this adapter is the only
+    compatibility boundary and is also used by the bundle runner below.
+    """
+    value = dict(raw)
+    if "tree" in value and "rank" in value and "null_space" in value:
+        native = value
+    else:
+        symmetry = {"NoSymm": "general", "Symmetric": "symmetric", "Hermitian": "hermitian"}
+        old_symmetry = value.get("symmetry", "NoSymm")
+        if isinstance(old_symmetry, int):
+            old_symmetry = ("NoSymm", "Symmetric", "Hermitian")[old_symmetry]
+        rank = value.get("tol_id", 1.0e-6)
+        rank_selection = {"type": "fixed", "rank": int(rank)} if isinstance(rank, int) and not isinstance(rank, bool) else {"type": "tolerance", "tolerance": float(rank)}
+        parent = {"Min": "minimum", "Max": "maximum", "Avg": "average", "Mid": "midpoint", "DoubleMin": "double_minimum", "Tol": "tolerance"}.get(str(value.get("rank_picking", "Min")), "minimum")
+        qr = str(value.get("qr_method", "RRQR")).lower()
+        def solver(name: Any) -> str:
+            return {"lulsq": "lu", "lulsq": "lu", "lulstsq": "lu", "lu": "lu", "svd": "svd", "cholesky": "cholesky"}.get(str(name).replace("_", "").lower(), "lu")
+        def pivot(name: Any) -> str:
+            return {"lu": "lu", "luhybrid": "lu_hybrid", "directinverse": "direct_inverse"}.get(str(name).replace("_", "").lower(), "lu_hybrid")
+        sampling_mode = value.get("fixed_rank_sampling_mode", "PerLevel")
+        if isinstance(sampling_mode, int):
+            sampling_mode = ("PerLevel", "Constant")[sampling_mode]
+        sampling_mode = {"perlevel": "per_level", "constant": "constant"}.get(str(sampling_mode).replace("_", "").lower(), "per_level")
+        batch = {"Joint": "conservative_disjoint_near_fields", "Split": "serial"}.get(str(value.get("fact_type", "Joint")), "conservative_disjoint_near_fields")
+        null = str(value.get("null_method", "Projection")).lower()
+        native = {
+            "tree": {"maximum_depth": int(value.get("max_tree_depth", 16)), "leaf_size": value.get("leaf_size"), "minimum_level": int(value.get("min_level", 1))},
+            "sampling": {"minimum_rows": int(value.get("min_num_samples", 0)), "oversampling": int(value.get("oversampling", 8)), "diagonal_oversampling": int(value.get("oversampling_diag_blocks", 16)), "fixed_rank_mode": str(sampling_mode).lower(), "fail_if_insufficient": True, "validate_before_factorization": True, "rows": None},
+            "threads": {"rayon_threads": int(value.get("factorization_threads", 1)), "blas_threads": 1, "rayon_threads_by_level": value.get("rayon_threads_by_level")},
+            "rank": rank_selection,
+            "parent_rank_policy": parent,
+            "id_algorithm": "srrqr" if qr == "srrqr" else "rrqr",
+            "srrqr_coefficient_bound": float(value.get("srrqr_coefficient_bound", 2.0)),
+            "symmetry": symmetry.get(str(old_symmetry), "general"),
+            "batching_strategy": batch,
+            "null_space": {"algorithm": {"projection": "projection", "qr": "qr", "svd": "svd"}.get(null, "projection"), "tolerance": float(value.get("tol_null", 1.0e-16)), "projection_solver": solver(value.get("near_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_null", 1.0e-16)), "absolute_floor": 0.0}},
+            "near_extraction": {"solver": solver(value.get("near_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_ext_near", 1.0e-16)), "absolute_floor": 0.0}},
+            "diagonal_extraction": {"solver": solver(value.get("diag_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_diag_ext", 1.0e-16)), "absolute_floor": 0.0}},
+            "near_pivot": {"method": pivot(value.get("near_pivot_method", value.get("lu_pivot_method", "LuHybrid"))), "shift": 0.0},
+            "diagonal_pivot": {"method": pivot(value.get("diag_pivot_method", value.get("diag_pivot_method", "LuHybrid"))), "shift": 0.0},
+        }
+    legacy = dict(value)
+    threads = dict(native.get("threads", {}))
+    threads.setdefault("factorization_threads", threads.get("rayon_threads", 1))
+    threads.setdefault("apply_threads", threads.get("rayon_threads", 1))
+    legacy["threads"] = threads
+    return native, _OptionsView(legacy)
+
+
 def _historical_time_stats(report: Mapping[str, Any]) -> dict[str, Any] | None:
     """Return the historical ``time_stats`` schema from a native RSRS report.
 
@@ -132,10 +217,15 @@ class _SingleBlasRsrsFactors:
         self,
         factors: Any,
         *,
+        dimension: int,
+        dtype: np.dtype,
         blas_threads: int = 1,
         openmp_threads: int = 1,
     ):
         self._factors = factors
+        self.dimension = int(dimension)
+        self.dtype = np.dtype(dtype)
+        self.report = json.loads(factors.report_json)
         self._blas_threads = int(blas_threads)
         self._openmp_threads = int(openmp_threads)
 
@@ -145,7 +235,12 @@ class _SingleBlasRsrsFactors:
     def apply(self, values, **options):
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             with threadpool_limits(limits=self._openmp_threads, user_api="openmp"):
-                return self._factors.apply(values, **options)
+                return self._factors.matmat(
+                    np.asarray(values),
+                    transpose=bool(options.get("transpose", False)),
+                    adjoint=bool(options.get("adjoint", False)),
+                    inverse=bool(options.get("inverse", False)),
+                )
 
     def matvec(self, values):
         return self.apply(values)
@@ -1316,13 +1411,15 @@ def run_rsrs(
     case_fingerprint: str | None = None,
     catalog_path: Path | None = None,
     sample_limit: int | None = None,
+    operator: Any | None = None,
+    sampling_operator: Any | None = None,
 ) -> RsrsRunResult:
-    from bempp_rsrs import InsufficientSamplesError, RsrsOptions, RsrsSession
+    from bempp_rsrs import RsrsSessionC64, RsrsSessionF64
     from so_kernels import create_operator
 
     cache = cache if isinstance(cache, SampleCache) else SampleCache(Path(cache))
     manifest = cache.manifest
-    sampling_operator = None
+    provided_sampling_operator = sampling_operator
     cached_operator_spec = manifest.get("operator")
     if operator_spec is None and cached_operator_spec is None:
         raise ValueError(
@@ -1338,8 +1435,8 @@ def run_rsrs(
         if cached_points.is_file():
             points = np.load(cached_points)
         else:
-            sampling_operator = create_operator(target_operator_spec)
-            points = getattr(sampling_operator, "points", None)
+            provided_sampling_operator = create_operator(target_operator_spec)
+            points = getattr(provided_sampling_operator, "points", None)
     elif isinstance(points, Path):
         points = np.load(points)
     if points is None:
@@ -1347,15 +1444,15 @@ def run_rsrs(
             "RSRS requires point coordinates; expose operator.points, save points.npy "
             "with the cache, or pass points explicitly"
         )
-    if not isinstance(options, RsrsOptions):
-        options = RsrsOptions.from_mapping(dict(options))
+    native_options, options = _native_rsrs_configuration(dict(options))
     # Initialise RSRS before a backend operator whenever cached points are
     # available.  Bempp-rs and RSRS both use MPI internally, and constructing
     # the operator first can leave the second extension unable to initialise
     # its MPI datatype state in the same Python process.
     dtype = np.dtype(manifest["dtype"])
-    session = RsrsSession(points, options, dtype=dtype)
-    operator = sampling_operator or create_operator(target_operator_spec)
+    session_type = RsrsSessionC64 if np.issubdtype(dtype, np.complexfloating) else RsrsSessionF64
+    session = session_type(points, json.dumps(native_options))
+    operator = operator or provided_sampling_operator or create_operator(target_operator_spec)
     expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
     if tuple(operator.shape) != expected_shape:
         raise ValueError(
@@ -1387,8 +1484,23 @@ def run_rsrs(
         f"available={available_sample_count} selected={loaded_sample_count}",
         flush=True,
     )
-    samples = cache.sample_bundle(max_rows=loaded_sample_count)
     execution = dict(execution_options or {})
+    sample_handoff_mode = str(execution.pop("sample_handoff", "auto")).lower()
+    if sample_handoff_mode not in {"auto", "arrays", "sketches"}:
+        raise ValueError("execution.sample_handoff must be auto, arrays, or sketches")
+    sketch_inputs = None
+    if sample_handoff_mode in {"auto", "sketches"}:
+        try:
+            sketch_inputs = cache.sketch_inputs(max_rows=loaded_sample_count)
+        except (ValueError, KeyError):
+            if sample_handoff_mode == "sketches":
+                raise
+    if sketch_inputs is not None:
+        sample_handoff_mode = "sketches"
+        print("[experiment] using sketch-only native handoff; test rows regenerate in Rust", flush=True)
+    else:
+        sample_handoff_mode = "arrays"
+        samples = cache.sample_bundle(max_rows=loaded_sample_count)
     # RSRS factorization deliberately uses one BLAS thread.  Rayon owns the
     # parallelism here; BLAS thread counts are process-global on most
     # backends, so calibrated per-factorization values can oversubscribe or
@@ -1475,36 +1587,50 @@ def run_rsrs(
                 limits=factorization_openmp_threads, user_api="openmp"
             ):
                 handoff_started = time.perf_counter()
-                session.add_samples(samples)
-                sample_handoff_seconds = time.perf_counter() - handoff_started
+                if sample_handoff_mode == "sketches":
+                    factors = session.factorize_sketches(
+                        sketch_inputs["y_sketch"],
+                        sketch_inputs["y_seed"],
+                        sketch_inputs["z_sketch"],
+                        sketch_inputs["z_seed"] if sketch_inputs["z_sketch"] is not None else None,
+                        sketch_inputs["z_adjoint"],
+                    )
+                else:
+                    factors = session.factorize(
+                        samples.y_test,
+                        samples.y_sketch,
+                        samples.z_test,
+                        samples.z_sketch,
+                    )
+                factorization_only_seconds = time.perf_counter() - handoff_started
+                sample_handoff_seconds = factorization_only_seconds
 
                 cleanup_started = time.perf_counter()
-                del samples
+                if sample_handoff_mode == "arrays":
+                    del samples
                 gc.collect()
                 sample_cleanup_seconds = time.perf_counter() - cleanup_started
                 print(
-                    "[experiment] sample handoff complete; released Python buffers "
+                    "[experiment] native sample handoff/factorization complete; released Python buffers "
                     f"handoff_seconds={sample_handoff_seconds:.3f} "
                     f"cleanup_seconds={sample_cleanup_seconds:.3f}",
                     flush=True,
                 )
 
-                factorization_started = time.perf_counter()
-                factors = session.factorize()
-                factorization_only_seconds = (
-                    time.perf_counter() - factorization_started
-                )
-    except InsufficientSamplesError as error:
+    except RuntimeError as error:
+        if "sample" not in str(error).lower():
+            raise
+        request = {"message": str(error), "available": available_sample_count, "selected": loaded_sample_count}
         print(
             "[experiment] RSRS stopped: insufficient samples "
-            f"request={vars(error.request)}",
+            f"request={request}",
             flush=True,
         )
         report = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "status": "insufficient_samples",
             "cache": str(cache.path),
-            "sample_request": vars(error.request),
+            "sample_request": request,
             "factorization_seconds": time.perf_counter() - started,
             "sample_handoff_seconds": sample_handoff_seconds,
             "sample_cleanup_seconds": sample_cleanup_seconds,
@@ -1516,6 +1642,8 @@ def run_rsrs(
     factorization_seconds = time.perf_counter() - started
     diagnostic_factors = _SingleBlasRsrsFactors(
         factors,
+        dimension=session.dimension,
+        dtype=dtype,
         blas_threads=rsrs_apply_blas_threads,
         openmp_threads=rsrs_apply_openmp_threads,
     )
@@ -1560,7 +1688,7 @@ def run_rsrs(
         "dtype": str(factors.dtype),
         "sample_count": loaded_sample_count,
         "available_sample_count": available_sample_count,
-        "configuration": options.to_mapping(),
+        "configuration": native_options,
         "diagnostics_configuration": {
             "error_probes": error_probes,
             "error_seed": error_seed,
@@ -1580,6 +1708,7 @@ def run_rsrs(
             "rsrs_apply_openmp_threads": rsrs_apply_openmp_threads,
             "target_openmp_threads": target_openmp_threads,
             "target_numba_threads": target_numba_threads,
+            "sample_handoff": sample_handoff_mode,
         },
         "rsrs": factors.report,
         "timings_seconds": {
@@ -1722,7 +1851,7 @@ def run_rsrs(
     return RsrsRunResult(diagnostic_factors, report)
 
 
-def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
+def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = None) -> RsrsRunResult | dict[str, Any]:
     """Execute one complete Python-owned experiment definition."""
     definition = dict(case)
     environment = {
@@ -1742,6 +1871,7 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     for key, value in process_environment.items():
         os.environ[key] = value
     from so_kernels import create_operator
+    operator_cache = operator_cache or OperatorCache()
 
     operator_spec = dict(definition["operator"])
     sampling_operator_spec = dict(definition.get("sampling_operator", operator_spec))
@@ -1770,7 +1900,7 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
     historical_options = dict(diagnostics.pop("historical_errors", {}))
     gmres_mode = str(gmres_options.get("mode", "none"))
     if gmres_mode == "unpreconditioned":
-        operator = create_operator(operator_spec)
+        operator = operator_cache.get(operator_spec, create_operator)
         gmres_result, solution_arrays = _gmres_report(
             operator,
             None,
@@ -1868,6 +1998,8 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
             )
         if sampling:
             raise ValueError(f"unknown sampling options: {sorted(sampling)}")
+        target_operator = operator_cache.get(operator_spec, create_operator)
+        sampling_operator = operator_cache.get(sampling_operator_spec, create_operator) if sampling_operator_spec != operator_spec else target_operator
         return run_rsrs(
             cache_path,
             definition.get("rsrs", {}),
@@ -1885,7 +2017,15 @@ def run_case(case: Mapping[str, Any]) -> RsrsRunResult | dict[str, Any]:
             case_fingerprint=case_fingerprint,
             catalog_path=catalog_path,
             sample_limit=sample_limit,
+            operator=target_operator,
+            sampling_operator=sampling_operator,
         )
     finally:
         if temporary_cache is not None:
             temporary_cache.cleanup()
+
+
+def run_bundle(cases: list[Mapping[str, Any]]) -> list[RsrsRunResult | dict[str, Any]]:
+    """Run cases in one process, reusing identical physical operators."""
+    cache = OperatorCache()
+    return [run_case(case, operator_cache=cache) for case in cases]

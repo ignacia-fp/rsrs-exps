@@ -46,6 +46,13 @@
     "sample_cache": "results/sample_cache/my_case",
     "output": null,
     "catalog": null,
+    "execution": {
+      "sample_handoff": "auto",
+      "factorization_blas_threads": 1,
+      "factorization_openmp_threads": 1,
+      "rsrs_apply_blas_threads": 1,
+      "rsrs_apply_openmp_threads": 1
+    },
     "sampling": {
       "target": 200,
       "load_count": null,

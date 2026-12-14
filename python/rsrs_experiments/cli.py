@@ -13,7 +13,7 @@ from .calibration import calibration_parser
 from .catalog import search_catalog, search_catalog_request
 from .configuration import load_definition, option_guide, render_script
 from .plotting import plot_error_summary, plot_gmres_residuals
-from .runner import run_case, run_rsrs
+from .runner import run_bundle, run_case, run_rsrs
 from .scattering import postprocess_scattering
 from .sampling import ParallelSamplingConfig, sample_operator
 
@@ -80,6 +80,17 @@ def _run_case(args: argparse.Namespace) -> int:
     result = run_case(_json(args.case))
     report = result.report if hasattr(result, "report") else result
     print(json.dumps(report, indent=2))
+    return 0
+
+
+def _run_bundle(args: argparse.Namespace) -> int:
+    raw = _json(str(args.cases))
+    cases = raw if isinstance(raw, list) else raw.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("bundle JSON must be a non-empty array or {\"cases\": [...]}")
+    results = run_bundle(cases)
+    reports = [item.report if hasattr(item, "report") else item for item in results]
+    print(json.dumps(reports, indent=2, default=str))
     return 0
 
 
@@ -313,6 +324,11 @@ def parser() -> argparse.ArgumentParser:
     )
     case.add_argument("case", help="JSON object or path to a JSON case")
     case.set_defaults(handler=_run_case)
+    bundle = commands.add_parser(
+        "run-bundle", help="run a JSON array of cases while reusing physical operators"
+    )
+    bundle.add_argument("cases", help="JSON array/path or {cases: [...]} file")
+    bundle.set_defaults(handler=_run_bundle)
     plot = commands.add_parser("plot-errors", help="plot errors from an RSRS JSON report")
     plot.add_argument("--report", type=Path, required=True)
     plot.add_argument("--output", type=Path, required=True)

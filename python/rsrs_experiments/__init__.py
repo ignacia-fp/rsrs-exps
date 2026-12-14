@@ -4,13 +4,14 @@ from .cache import SampleCache
 from .calibration import run_calibration
 from .thread_scheduling import LevelWork, plan_thread_schedule
 from .configuration import CATALOGS, compile_case, render_script
-from .runner import RsrsRunResult, run_case, run_rsrs
+from .runner import OperatorCache, RsrsRunResult, run_bundle, run_case, run_rsrs
 from .sampling import ParallelSamplingConfig, ParallelSamplingResult, sample_operator
 
 __all__ = [
     "ParallelSamplingConfig",
     "ParallelSamplingResult",
     "RsrsRunResult",
+    "OperatorCache",
     "SampleCache",
     "run_calibration",
     "LevelWork",
@@ -19,6 +20,7 @@ __all__ = [
     "compile_case",
     "render_script",
     "run_case",
+    "run_bundle",
     "run_rsrs",
     "sample_operator",
 ]

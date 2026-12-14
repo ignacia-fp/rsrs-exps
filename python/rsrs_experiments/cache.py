@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -387,6 +387,33 @@ class SampleCache:
             values.get("z_test"),
             values.get("z_sketch"),
         )
+
+    def sketch_inputs(self, *, max_rows: int | None = None) -> dict[str, Any]:
+        """Return only the stored sketches and deterministic test recipes.
+
+        Sketch-only caches are the preferred hand-off to native RSRS: the Rust
+        binding regenerates canonical test rows from the recorded seeds, so the
+        Python process never materialises a second ``N x s`` pair.  Full/legacy
+        caches deliberately raise here and continue through ``sample_bundle``
+        so their historical loading semantics remain unchanged.
+        """
+        manifest = self.manifest
+        generator = manifest.get("test_generator")
+        stored = set(manifest.get("stored_families", ()))
+        if not isinstance(generator, dict) or generator.get("type") != "rsrs_counter_based":
+            raise ValueError("cache has no canonical deterministic test generator")
+        required = {"y_sketch"} | ({"z_sketch"} if manifest.get("has_z") else set())
+        if not required.issubset(stored):
+            raise ValueError("cache does not store the complete sketch-only family")
+        values = self.arrays(max_rows=max_rows)
+        return {
+            "y_sketch": values["y_sketch"],
+            "z_sketch": values.get("z_sketch"),
+            "y_seed": int(generator.get("seed", manifest.get("seed", 0))),
+            "z_seed": int(generator.get("seed", manifest.get("seed", 0))),
+            "z_adjoint": str(generator.get("z_convention", "transpose")).lower()
+            in {"adjoint", "conjugate_transpose"},
+        }
 
     def iter_chunks(self) -> Iterator[tuple[Path, dict[str, np.ndarray]]]:
         for path in self.chunk_paths():

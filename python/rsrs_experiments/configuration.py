@@ -206,7 +206,7 @@ def resolve_leaf_size(
     tol_id: Any,
     geometry_class: Any = None,
 ) -> int:
-    """Resolve the octree leaf size using the policy from rsrs-exps main.
+    """Resolve the octree leaf size using the current experiment policy.
 
     An explicit positive leaf size always wins. Adaptive ID uses 50 points per
     leaf. In fixed-rank mode, rank ``k`` uses ``4k`` for square/2D problems,
