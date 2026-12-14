@@ -436,10 +436,10 @@ require_local_checkout "$SO_KERNELS_ROOT" "so-kernels checkout" \
 uv pip install -e "$SO_KERNELS_ROOT" --no-deps
 
 require_local_checkout "$RSRS_ROOT" "RSRS checkout" \
-  "Clone rsrs beside rsrs-exps or set RSRS_ROOT." "python-native/pyproject.toml"
+  "Clone rsrs beside rsrs-exps or set RSRS_ROOT." "bindings/python/pyproject.toml"
 if [ "$BUILD_RSRS_EXTENSION" = "1" ]; then
   echo "[setup] Building sample-fed RSRS Python extension"
-  pushd "$RSRS_ROOT/python-native" >/dev/null
+  pushd "$RSRS_ROOT/bindings/python" >/dev/null
   maturin develop --release
   popd >/dev/null
 else
