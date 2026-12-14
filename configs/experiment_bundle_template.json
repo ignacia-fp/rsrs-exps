@@ -59,6 +59,8 @@
       "save_samples": true,
       "workers": 4,
       "batch_size": 10,
+      "blas_threads": 1,
+      "openmp_threads": 1,
       "seed": 0,
       "test_distribution": 0,
       "sparse_inverse_density": 8,

@@ -45,6 +45,8 @@ def _sample(args: argparse.Namespace) -> int:
             output=args.output,
             workers=args.workers,
             batch_size=args.batch_size,
+            blas_threads=args.blas_threads,
+            openmp_threads=args.openmp_threads,
             seed=args.seed,
             test_distribution=args.test_distribution,
             sparse_inverse_density=args.sparse_inverse_density,
@@ -282,6 +284,8 @@ def parser() -> argparse.ArgumentParser:
     sample.add_argument("--samples", type=int, required=True)
     sample.add_argument("--workers", type=int, default=1)
     sample.add_argument("--batch-size", type=int, default=10)
+    sample.add_argument("--blas-threads", type=int, default=1)
+    sample.add_argument("--openmp-threads", type=int, default=1)
     sample.add_argument("--seed", type=int, default=0)
     sample.add_argument(
         "--test-distribution",

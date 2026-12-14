@@ -81,9 +81,17 @@ rsrs-experiment sample \
   --samples 4000 \
   --workers 8 \
   --batch-size 10 \
+  --blas-threads 4 \
+  --openmp-threads 1 \
   --validate sampled \
   --output results/sample_cache/my_case
 ```
+
+Sampling profiles record operator assembly, worker startup/warm-up, steady-state
+matvec time, validation, consolidation, throughput, and per-worker settings.
+The product `workers * blas_threads` should normally fit the allocated CPU
+count; process isolation remains enabled so ExaFMM workers never share runtime
+files.
 
 Validation may be disabled, sampled quickly, or applied to every row. Python
 never asks RSRS to sample implicitly: insufficient rows produce a structured

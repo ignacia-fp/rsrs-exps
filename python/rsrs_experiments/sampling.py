@@ -16,6 +16,7 @@ import time
 from typing import Any, Literal, Mapping
 
 import numpy as np
+from threadpoolctl import threadpool_limits
 
 from .cache import (
     FAMILIES,
@@ -37,6 +38,8 @@ class ParallelSamplingConfig:
     output: Path
     workers: int = 1
     batch_size: int = 10
+    blas_threads: int = 1
+    openmp_threads: int = 1
     seed: int = 0
     test_distribution: str = "auto"
     sparse_inverse_density: int = 8
@@ -60,6 +63,8 @@ class ParallelSamplingConfig:
             raise ValueError("validation_workers must be positive")
         if self.validation_batch_size is not None and self.validation_batch_size < 1:
             raise ValueError("validation_batch_size must be positive")
+        if self.blas_threads < 1 or self.openmp_threads < 1:
+            raise ValueError("blas_threads and openmp_threads must be positive")
         if self.sparse_inverse_density < 1:
             raise ValueError("sparse_inverse_density must be positive")
         if self.generator_version not in {1, TEST_GENERATOR_VERSION}:
@@ -76,6 +81,10 @@ _OPERATOR: Any | None = None
 _WORKER_DIRECTORY: Path | None = None
 _WARMED_Y = False
 _WARMED_Z = False
+_WORKER_ASSEMBLY_SECONDS = 0.0
+_WORKER_STARTUP_SECONDS = 0.0
+_WORKER_BLAS_THREADS = 1
+_WORKER_OPENMP_THREADS = 1
 
 
 def _apply(operator: Any, vectors: np.ndarray) -> np.ndarray:
@@ -88,9 +97,13 @@ def _apply(operator: Any, vectors: np.ndarray) -> np.ndarray:
             axis=1,
         )
     elif hasattr(operator, "matmat"):
-        result = np.asarray(operator.matmat(vectors))
+        with threadpool_limits(limits=_WORKER_BLAS_THREADS, user_api="blas"):
+            with threadpool_limits(limits=_WORKER_OPENMP_THREADS, user_api="openmp"):
+                result = np.asarray(operator.matmat(vectors))
     else:
-        result = np.asarray(operator @ vectors)
+        with threadpool_limits(limits=_WORKER_BLAS_THREADS, user_api="blas"):
+            with threadpool_limits(limits=_WORKER_OPENMP_THREADS, user_api="openmp"):
+                result = np.asarray(operator @ vectors)
     if result.size != vectors.size:
         raise RuntimeError(f"operator returned {result.size} entries, expected {vectors.size}")
     return result.reshape(vectors.shape)
@@ -113,12 +126,20 @@ def _transpose(operator: Any) -> Any:
     raise TypeError("nonsymmetric sampling requires an explicit algebraic transpose")
 
 
-def _worker_init(operator_spec: Mapping[str, Any], root: str, environment: Mapping[str, str]):
+def _worker_init(operator_spec: Mapping[str, Any], root: str, environment: Mapping[str, str], blas_threads: int = 1, openmp_threads: int = 1):
     global _OPERATOR, _WORKER_DIRECTORY, _WARMED_Y, _WARMED_Z
+    global _WORKER_ASSEMBLY_SECONDS, _WORKER_STARTUP_SECONDS, _WORKER_BLAS_THREADS, _WORKER_OPENMP_THREADS
+    worker_started = time.perf_counter()
     from so_kernels import create_operator
 
     for key, value in environment.items():
         os.environ[str(key)] = str(value)
+    _WORKER_BLAS_THREADS = int(blas_threads)
+    _WORKER_OPENMP_THREADS = int(openmp_threads)
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(_WORKER_BLAS_THREADS))
+    os.environ.setdefault("MKL_NUM_THREADS", str(_WORKER_BLAS_THREADS))
+    os.environ.setdefault("BLIS_NUM_THREADS", str(_WORKER_BLAS_THREADS))
+    os.environ.setdefault("OMP_NUM_THREADS", str(_WORKER_OPENMP_THREADS))
     workers_root = Path(root)
     workers_root.mkdir(parents=True, exist_ok=True)
     # Do not rely only on a PID: schedulers and repeated runs may reuse process
@@ -133,7 +154,10 @@ def _worker_init(operator_spec: Mapping[str, Any], root: str, environment: Mappi
         os.environ[variable] = str(worker_root)
     tempfile.tempdir = str(worker_root)
     _WORKER_DIRECTORY = worker_root
+    assembly_started = time.perf_counter()
     _OPERATOR = create_operator(operator_spec)
+    _WORKER_ASSEMBLY_SECONDS = time.perf_counter() - assembly_started
+    _WORKER_STARTUP_SECONDS = time.perf_counter() - worker_started
     _WARMED_Y = False
     _WARMED_Z = False
 
@@ -220,6 +244,10 @@ def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         "y_apply_seconds": y_seconds,
         "z_apply_seconds": z_seconds,
         "elapsed_seconds": time.perf_counter() - started,
+        "operator_assembly_seconds": _WORKER_ASSEMBLY_SECONDS,
+        "worker_startup_seconds": _WORKER_STARTUP_SECONDS,
+        "blas_threads": _WORKER_BLAS_THREADS,
+        "openmp_threads": _WORKER_OPENMP_THREADS,
     }
     print(
         f"[sampling-worker] pid={os.getpid()} rows={row_start}:{row_stop} "
@@ -278,6 +306,10 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         "worker_pid": os.getpid(),
         "errors": errors,
         "max_error": max(errors.values()),
+        "operator_assembly_seconds": _WORKER_ASSEMBLY_SECONDS,
+        "worker_startup_seconds": _WORKER_STARTUP_SECONDS,
+        "blas_threads": _WORKER_BLAS_THREADS,
+        "openmp_threads": _WORKER_OPENMP_THREADS,
     }
     print(
         f"[validation-worker] pid={os.getpid()} rows={result['row_start']}:"
@@ -333,6 +365,7 @@ def _selected_validation(
 
 
 def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
+    total_started = time.perf_counter()
     output = Path(config.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     workspace = (
@@ -420,7 +453,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
             max_workers=min(config.workers, len(tasks)),
             mp_context=context,
             initializer=_worker_init,
-            initargs=(dict(config.operator), str(workers_root / "sampling"), dict(config.environment)),
+            initargs=(dict(config.operator), str(workers_root / "sampling"), dict(config.environment), config.blas_threads, config.openmp_threads),
         ) as executor:
             futures = {executor.submit(_sample_batch, task): task for task in tasks}
             for future in cf.as_completed(futures):
@@ -444,6 +477,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     sampling_seconds = time.perf_counter() - started
     completed.sort(key=lambda item: item["row_start"])
     print("[sampling] assembling row-ordered sample arrays", flush=True)
+    consolidation_started = time.perf_counter()
     cache = assemble_cache(
         output,
         completed,
@@ -453,6 +487,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
         sparse_inverse_density=config.sparse_inverse_density,
         generator_version=config.generator_version,
     )
+    consolidation_seconds = time.perf_counter() - consolidation_started
     print(
         f"[sampling] assembled rows={effective_sample_count} elapsed={sampling_seconds:.1f}s",
         flush=True,
@@ -495,6 +530,8 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                 dict(config.operator),
                 str(workers_root / "validation"),
                 dict(config.environment),
+                config.blas_threads,
+                config.openmp_threads,
             ),
         ) as executor:
             validation_results = list(executor.map(_validate_batch, validation_tasks))
@@ -511,6 +548,38 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
             )
 
     first = completed[0]
+    worker_profiles = {}
+    for item in completed:
+        pid = str(item.get("worker_pid") or "resumed")
+        profile = worker_profiles.setdefault(pid, {
+            "operator_assembly_seconds": item.get("operator_assembly_seconds", 0.0),
+            "worker_startup_seconds": item.get("worker_startup_seconds", 0.0),
+            "blas_threads": item.get("blas_threads", config.blas_threads),
+            "openmp_threads": item.get("openmp_threads", config.openmp_threads),
+            "rows": 0,
+            "batches": 0,
+        })
+        profile["rows"] += int(item.get("count", 0))
+        profile["batches"] += 1
+    assembly_values = [float(v["operator_assembly_seconds"]) for v in worker_profiles.values() if v["operator_assembly_seconds"]]
+    startup_values = [float(v["worker_startup_seconds"]) for v in worker_profiles.values() if v["worker_startup_seconds"]]
+    generated_rows = sum(int(item.get("count", 0)) for item in completed if not item.get("resumed", False))
+    profile = {
+        "operator_assembly_seconds": max(assembly_values, default=0.0),
+        "operator_assembly_seconds_sum": sum(assembly_values),
+        "worker_startup_seconds": max(startup_values, default=0.0),
+        "sampling_seconds": sampling_seconds,
+        "validation_seconds": validation_seconds,
+        "consolidation_seconds": consolidation_seconds,
+        "total_seconds": time.perf_counter() - total_started,
+        "generated_rows": generated_rows,
+        "rows_per_second": generated_rows / sampling_seconds if sampling_seconds > 0 else 0.0,
+        "workers": min(config.workers, max(len(tasks), 1)),
+        "batch_size": config.batch_size,
+        "blas_threads": config.blas_threads,
+        "openmp_threads": config.openmp_threads,
+        "worker_profiles": worker_profiles,
+    }
     report = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "status": "complete",
@@ -528,6 +597,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
         "sampling_seconds": sampling_seconds,
         "validation_seconds": validation_seconds,
         "validation_results": validation_results,
+        "sampling_profile": profile,
     }
     (output / "manifest.json").write_text(
         json.dumps(
