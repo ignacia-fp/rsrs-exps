@@ -26,3 +26,6 @@ vendor/
 
 # Temporary
 *.log
+
+# Generated experiment outputs and reports
+results/
