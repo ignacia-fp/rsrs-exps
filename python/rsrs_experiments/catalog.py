@@ -167,6 +167,7 @@ def search_catalog(
             "case_definition": str(output / "case_definition.json"),
             "combined_report": str(output / "rsrs_report.json"),
             "factorization_report": str(output / "factorization_report.json"),
+            "rank_report": str(output / "rank_report.json"),
             "solves_report": str(output / "solves_report.json"),
             "errors_report": str(output / "errors_report.json"),
         }

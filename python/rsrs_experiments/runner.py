@@ -408,6 +408,109 @@ class _SingleBlasRsrsFactors:
         )
 
 
+def _rank_report(report: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Build the compact, legacy-style rank/box report.
+
+    The native factorization report keeps the complete cycle and batch
+    diagnostics.  This view is deliberately easier to inspect: one entry per
+    processed box, grouped by level, with the local box sizes, computed rank,
+    eliminated DOFs, and the level aggregates that were printed by the legacy
+    driver.  ``skeleton_size`` is the local RSRS rank and ``redundant_size``
+    is the number eliminated by that box.
+    """
+
+    rsrs = report.get("rsrs")
+    if not isinstance(rsrs, Mapping):
+        return None
+    cycles = rsrs.get("cycles", [])
+    levels = rsrs.get("levels", [])
+    if not isinstance(cycles, list) or not isinstance(levels, list):
+        return None
+
+    def stats(values: list[int]) -> dict[str, float | int]:
+        if not values:
+            return {"min": 0, "max": 0, "mean": 0.0, "stddev": 0.0, "total": 0}
+        mean = sum(values) / len(values)
+        return {
+            "min": min(values),
+            "max": max(values),
+            "mean": mean,
+            "stddev": (sum((value - mean) ** 2 for value in values) / len(values)) ** 0.5,
+            "total": sum(values),
+        }
+
+    boxes_by_level: dict[int, list[dict[str, Any]]] = {}
+    for ordinal, raw in enumerate(cycles):
+        if not isinstance(raw, Mapping):
+            continue
+        level = int(raw.get("level", 0))
+        box = {
+            "ordinal": ordinal,
+            "batch": int(raw.get("batch", 0)),
+            "target_size": int(raw.get("target_size", 0)),
+            "near_size": int(raw.get("near_size", 0)),
+            "rank": int(raw.get("skeleton_size", 0)),
+            "skeleton_size": int(raw.get("skeleton_size", 0)),
+            "redundant_size": int(raw.get("redundant_size", 0)),
+            "elapsed_seconds": float(raw.get("elapsed_seconds", 0.0)),
+        }
+        boxes_by_level.setdefault(level, []).append(box)
+
+    level_rows: list[dict[str, Any]] = []
+    for raw in levels:
+        if not isinstance(raw, Mapping):
+            continue
+        level = int(raw.get("level", 0))
+        boxes = boxes_by_level.get(level, [])
+        level_rows.append(
+            {
+                "level": level,
+                "boxes": int(raw.get("boxes", len(boxes))),
+                "batches": int(raw.get("batches", 0)),
+                "active_dofs_before": int(raw.get("active_dofs_before", 0)),
+                "active_dofs_after": int(raw.get("active_dofs_after", 0)),
+                "elapsed_seconds": float(raw.get("elapsed_seconds", 0.0)),
+                "maximum_sample_rows_used": int(raw.get("maximum_sample_rows_used", 0)),
+                "ranks": {
+                    "minimum": int(raw.get("minimum_rank", 0)),
+                    "maximum": int(raw.get("maximum_rank", 0)),
+                    "mean": float(raw.get("mean_rank", 0.0)),
+                    "stddev": float(stats([int(box["rank"]) for box in boxes])["stddev"]),
+                },
+                "box_sizes": {
+                    "target": stats([int(box["target_size"]) for box in boxes]),
+                    "near": stats([int(box["near_size"]) for box in boxes]),
+                    "skeleton": stats([int(box["skeleton_size"]) for box in boxes]),
+                    "redundant": stats([int(box["redundant_size"]) for box in boxes]),
+                },
+                "boxes_detail": boxes,
+            }
+        )
+    level_rows.sort(key=lambda row: row["level"])
+    return {
+        "schema_version": 1,
+        "dimension": int(rsrs.get("dimension", report.get("dimension", 0))),
+        "sample_rows": {
+            "available": int(rsrs.get("available_sample_rows", report.get("available_sample_count", 0))),
+            "loaded": int(rsrs.get("used_sample_rows", report.get("sample_count", 0))),
+            "maximum_used": int(rsrs.get("maximum_sample_rows_used", 0)),
+            "required": int(rsrs.get("required_sample_rows", 0)),
+        },
+        "timing_seconds": {
+            "loading": float(rsrs.get("loading_seconds", 0.0)),
+            "factorization": float(rsrs.get("factorization_seconds", 0.0)),
+            "extraction": float(rsrs.get("extraction_seconds", 0.0)),
+        },
+        "summary": {
+            "levels": len(level_rows),
+            "boxes": sum(int(row["boxes"]) for row in level_rows),
+            "rank_minimum": min((row["ranks"]["minimum"] for row in level_rows), default=0),
+            "rank_maximum": max((row["ranks"]["maximum"] for row in level_rows), default=0),
+        },
+        "levels": level_rows,
+    }
+
+
 def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
     """Write the combined report plus focused error and solve reports."""
 
@@ -468,6 +571,10 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
         if time_stats is not None:
             write_json(output / "time_stats.json", time_stats)
             print(f"[report] times={output / 'time_stats.json'}", flush=True)
+        rank_report = _rank_report(report)
+        if rank_report is not None:
+            write_json(output / "rank_report.json", rank_report)
+            print(f"[report] ranks={output / 'rank_report.json'}", flush=True)
     if "gmres" in report:
         solves_report = {**common, "gmres": report["gmres"]}
         write_json(output / "solves_report.json", solves_report)

@@ -512,6 +512,13 @@ def test_sample_cache_runs_rsrs_and_extracts_errors(tmp_path):
     assert (tmp_path / "rsrs_result" / "rsrs_report.json").is_file()
     assert (tmp_path / "rsrs_result" / "errors_report.json").is_file()
     assert (tmp_path / "rsrs_result" / "factorization_report.json").is_file()
+    rank_report_path = tmp_path / "rsrs_result" / "rank_report.json"
+    assert rank_report_path.is_file()
+    rank_report = json.loads(rank_report_path.read_text())
+    assert rank_report["schema_version"] == 1
+    assert rank_report["summary"]["boxes"] > 0
+    assert rank_report["levels"]
+    assert rank_report["levels"][0]["boxes_detail"][0]["rank"] >= 0
     assert (tmp_path / "rsrs_result" / "solves_report.json").is_file()
     solutions = tmp_path / "rsrs_result" / "solutions.h5"
     assert solutions.is_file()
