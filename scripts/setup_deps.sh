@@ -18,6 +18,8 @@ SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-ker
 SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
 BUILD_RSRS_EXTENSION="${BUILD_RSRS_EXTENSION:-1}"
+BUILD_KIFMM="${BUILD_KIFMM:-1}"
+BUILD_RSRS_HDF5="${BUILD_RSRS_HDF5:-0}"
 EXAFMM_PREFIX="${EXAFMM_PREFIX:-$DEPS_DIR/exafmm-prefix}"
 PYTHON_BIN="${PYTHON_BIN:-}"
 ENABLE_EXAFMM="${ENABLE_EXAFMM:-auto}"
@@ -54,6 +56,8 @@ echo "[setup] RSRS_ROOT=$RSRS_ROOT"
 echo "[setup] SO_KERNELS_ROOT=$SO_KERNELS_ROOT"
 echo "[setup] AUTO_FETCH_REPOS=$AUTO_FETCH_REPOS"
 echo "[setup] BUILD_RSRS_EXTENSION=$BUILD_RSRS_EXTENSION"
+echo "[setup] BUILD_KIFMM=$BUILD_KIFMM"
+echo "[setup] BUILD_RSRS_HDF5=$BUILD_RSRS_HDF5"
 echo "[setup] Using EXAFMM_PREFIX=$EXAFMM_PREFIX"
 echo "[setup] Using PYTHON_BIN=$PYTHON_BIN"
 echo "[setup] ENABLE_EXAFMM=$ENABLE_EXAFMM"
@@ -216,6 +220,49 @@ configure_exafmm_runtime_env() {
   echo "[setup] EXAFMM_PREFIX=$EXAFMM_PREFIX"
 }
 
+configure_hdf5_runtime_env() {
+  local system="$(uname -s)"
+  local prefix="${HDF5_DIR:-}"
+
+  if [ -z "$prefix" ]; then
+    if [ "$system" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+      prefix="$(brew --prefix hdf5 2>/dev/null || true)"
+    elif command -v h5cc >/dev/null 2>&1; then
+      # h5cc is normally installed below <prefix>/bin.
+      prefix="$(dirname "$(dirname "$(readlink -f "$(command -v h5cc)")")")"
+    fi
+  fi
+
+  if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
+    echo "[setup] ERROR: BUILD_RSRS_HDF5=1 but no HDF5 installation was found."
+    echo "[setup] Load an HDF5 1.x module or set HDF5_DIR explicitly."
+    exit 1
+  fi
+
+  if [ ! -d "$prefix/include" ] || [ ! -d "$prefix/lib" ]; then
+    echo "[setup] ERROR: HDF5_DIR does not contain include/ and lib/: $prefix"
+    exit 1
+  fi
+
+  local version=""
+  if command -v h5cc >/dev/null 2>&1; then
+    version="$(h5cc -showconfig 2>/dev/null | awk -F: '/HDF5 Version/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+  fi
+  if [[ "$version" == 2.* ]]; then
+    echo "[setup] ERROR: HDF5 $version is not supported by hdf5-rust; use HDF5 1.x."
+    exit 1
+  fi
+
+  export HDF5_DIR="$prefix"
+  prepend_path_var CPATH "$prefix/include"
+  prepend_path_var LIBRARY_PATH "$prefix/lib"
+  case "$system" in
+    Darwin) prepend_path_var DYLD_LIBRARY_PATH "$prefix/lib" ;;
+    *) prepend_path_var LD_LIBRARY_PATH "$prefix/lib" ;;
+  esac
+  echo "[setup] HDF5_DIR=$HDF5_DIR ($system)"
+}
+
 write_local_env_file() {
   local env_file="$WORKSPACE/.rsrs-env.sh"
 
@@ -225,8 +272,8 @@ write_local_env_file() {
     printf 'export RSRS_WORKSPACE="%s"\n' "$WORKSPACE"
     printf 'export PYTHON_INCLUDE_DIR="%s"\n' "$PYTHON_INCLUDE_DIR"
     printf 'export PYTHON_LIB_DIR="%s"\n' "$PYTHON_LIB_DIR"
-    printf 'export BEMPP_KIFMM_ROOT="%s"\n' "$BEMPP_KIFMM_ROOT"
-    printf 'export KIFMM_ROOT="%s"\n' "$KIFMM_ROOT"
+    printf 'export BEMPP_KIFMM_ROOT="%s"\n' "${BEMPP_KIFMM_ROOT:-}"
+    printf 'export KIFMM_ROOT="%s"\n' "${KIFMM_ROOT:-}"
     if [ -n "${BEMPP_KIFMM_LIBRARY:-}" ]; then
       printf 'export BEMPP_KIFMM_LIBRARY="%s"\n' "$BEMPP_KIFMM_LIBRARY"
       printf 'export KIFMM_LIBRARY="%s"\n' "$KIFMM_LIBRARY"
@@ -456,30 +503,32 @@ if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.bempp_installed.ok" ] || [ "$
   echo "$BEMPP_INSTALL_SOURCE" > "$DEPS_DIR/.bempp_installed.ok"
 fi
 
-# ---- kifmm-for-rsrs (from checked-out submodule) ----
-require_local_checkout \
-  "$LOCAL_KIFMM_DIR" \
-  "kifmm-for-rsrs checkout" \
-  "Run 'git submodule update --init --recursive' so the external repositories are available." \
-  "kifmm/pyproject.toml"
+if [ "$BUILD_KIFMM" = "1" ]; then
+  # ---- kifmm-for-rsrs (from checked-out submodule) ----
+  require_local_checkout \
+    "$LOCAL_KIFMM_DIR" \
+    "kifmm-for-rsrs checkout" \
+    "Run 'git submodule update --init --recursive' so the external repositories are available." \
+    "kifmm/pyproject.toml"
 
-KIFMM_SOURCE_DIR="$LOCAL_KIFMM_DIR"
+  KIFMM_SOURCE_DIR="$LOCAL_KIFMM_DIR"
+  KIFMM_INSTALL_MARKER="$DEPS_DIR/.kifmm_installed.ok"
+  KIFMM_INSTALL_SOURCE_FILE="$DEPS_DIR/.kifmm_install_source"
+  KIFMM_INSTALL_SOURCE="$KIFMM_SOURCE_DIR"
+  KIFMM_PREVIOUS_SOURCE="$(cat "$KIFMM_INSTALL_SOURCE_FILE" 2>/dev/null || true)"
 
-KIFMM_INSTALL_MARKER="$DEPS_DIR/.kifmm_installed.ok"
-KIFMM_INSTALL_SOURCE_FILE="$DEPS_DIR/.kifmm_install_source"
-KIFMM_INSTALL_SOURCE="$KIFMM_SOURCE_DIR"
-KIFMM_PREVIOUS_SOURCE="$(cat "$KIFMM_INSTALL_SOURCE_FILE" 2>/dev/null || true)"
-
-if [ "$VENV_CREATED" = "1" ] || [ "$KIFMM_PREVIOUS_SOURCE" != "$KIFMM_INSTALL_SOURCE" ] || source_tree_newer_than_marker "$KIFMM_SOURCE_DIR" "$KIFMM_INSTALL_MARKER"; then
-  echo "[setup] Building & installing kifmm-for-rsrs from submodule checkout at $LOCAL_KIFMM_DIR"
-  pushd "$KIFMM_SOURCE_DIR/kifmm" >/dev/null
-  maturin develop --release
-  popd >/dev/null
-  printf '%s\n' "$KIFMM_INSTALL_SOURCE" > "$KIFMM_INSTALL_SOURCE_FILE"
-  touch "$KIFMM_INSTALL_MARKER"
+  if [ "$VENV_CREATED" = "1" ] || [ "$KIFMM_PREVIOUS_SOURCE" != "$KIFMM_INSTALL_SOURCE" ] || source_tree_newer_than_marker "$KIFMM_SOURCE_DIR" "$KIFMM_INSTALL_MARKER"; then
+    echo "[setup] Building & installing kifmm-for-rsrs from submodule checkout at $LOCAL_KIFMM_DIR"
+    pushd "$KIFMM_SOURCE_DIR/kifmm" >/dev/null
+    maturin develop --release
+    popd >/dev/null
+    printf '%s\n' "$KIFMM_INSTALL_SOURCE" > "$KIFMM_INSTALL_SOURCE_FILE"
+    touch "$KIFMM_INSTALL_MARKER"
+  fi
+  configure_kifmm_runtime_env "$KIFMM_SOURCE_DIR"
+else
+  echo "[setup] Skipping KiFMM build (BUILD_KIFMM=$BUILD_KIFMM)"
 fi
-
-configure_kifmm_runtime_env "$KIFMM_SOURCE_DIR"
 write_local_env_file
 
 # ---- Python kernel and sample-fed RSRS packages ----
@@ -491,8 +540,13 @@ require_local_checkout "$RSRS_ROOT" "RSRS checkout" \
   "Clone rsrs beside rsrs-exps or set RSRS_ROOT." "bindings/python/pyproject.toml"
 if [ "$BUILD_RSRS_EXTENSION" = "1" ]; then
   echo "[setup] Building sample-fed RSRS Python extension"
+  RSRS_MATURIN_FEATURES=()
+  if [ "$BUILD_RSRS_HDF5" = "1" ]; then
+    configure_hdf5_runtime_env
+    RSRS_MATURIN_FEATURES+=(--features hdf5-store)
+  fi
   pushd "$RSRS_ROOT/bindings/python" >/dev/null
-  maturin develop --release
+  maturin develop --release "${RSRS_MATURIN_FEATURES[@]}"
   popd >/dev/null
 else
   echo "[setup] Skipping RSRS Python extension build"

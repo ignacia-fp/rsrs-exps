@@ -189,7 +189,7 @@ def test_json_template_generates_and_runs_correct_case(
                 "oversampling": 8,
                 "oversampling_diag_blocks": 8,
                 "max_tree_depth": 4,
-                "leaf_size": 8,
+                    "leaf_size": 8,
                 "symmetry": symmetry,
                 "fixed_rank_sampling_mode": 0,
                 "nonsymmetric_id_combination": 1,

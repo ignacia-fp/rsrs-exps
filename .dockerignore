@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.codex_tmp/
+.legacy/
+tmp/
 target/
 results/
 vendor/

@@ -13,6 +13,7 @@ from .calibration import calibration_parser
 from .catalog import search_catalog, search_catalog_request
 from .configuration import load_definition, option_guide, render_script
 from .plotting import plot_error_summary, plot_gmres_residuals
+from .timing import write_timing_outputs
 from .runner import run_bundle, run_case, run_rsrs
 from .scattering import postprocess_scattering
 from .sampling import ParallelSamplingConfig, sample_operator
@@ -98,6 +99,17 @@ def _run_bundle(args: argparse.Namespace) -> int:
 
 def _plot(args: argparse.Namespace) -> int:
     print(plot_error_summary(args.report, args.output))
+    return 0
+
+
+def _plot_timings(args: argparse.Namespace) -> int:
+    report = json.loads(args.report.read_text())
+    timing = write_timing_outputs(
+        args.output,
+        report,
+        include_gmres_pie=args.include_gmres,
+    )
+    print(json.dumps(timing, indent=2))
     return 0
 
 
@@ -200,6 +212,15 @@ def _plot_request(args: argparse.Namespace) -> int:
         settings = dict(plots["gmres_residuals"])
         path = destination / settings.get("filename", "gmres_residuals.png")
         print(plot_gmres_residuals(rows, path, title=settings.get("title")))
+    if plots.get("timings", {}).get("enabled", False):
+        settings = dict(plots["timings"])
+        timing_output = destination / settings.get("directory", "timings")
+        report = rows[0].get("report", rows[0])
+        print(write_timing_outputs(
+            timing_output,
+            report,
+            include_gmres_pie=bool(settings.get("include_gmres_pie", False)),
+        ))
     unsupported = [
         name
         for name in ("rcs", "field_planes")
@@ -337,6 +358,13 @@ def parser() -> argparse.ArgumentParser:
     plot.add_argument("--report", type=Path, required=True)
     plot.add_argument("--output", type=Path, required=True)
     plot.set_defaults(handler=_plot)
+    timing_plot = commands.add_parser(
+        "plot-timings", help="write timing accounting and pie charts from an RSRS report"
+    )
+    timing_plot.add_argument("--report", type=Path, required=True)
+    timing_plot.add_argument("--output", type=Path, required=True)
+    timing_plot.add_argument("--include-gmres", action="store_true")
+    timing_plot.set_defaults(handler=_plot_timings)
     options = commands.add_parser("options", help="print the numbered option guide")
     options.set_defaults(handler=_options)
     search = commands.add_parser(

@@ -144,3 +144,32 @@ python -m pytest tests -q
 
 The current implementation checklist is maintained in
 [Refactor requirements](docs/REFACTOR_REQUIREMENTS.md).
+
+### Sample-budget planner
+
+Cases use the Bempp-compatible octree planner by default. Fixed-rank cases may
+request the optional Tetraleaf topology planner by adding
+`"planner_backend": "tetraleaf"` to the RSRS options and building the native
+binding with `--features tetraleaf`. This is a preflight only: the native
+factorization still receives the same nested RSRS configuration and supplied
+sample arrays. Tolerance-ranked cases remain data-dependent and are checked by
+the factorization itself.
+
+### Optional native HDF5 support
+
+The setup script detects macOS and Linux HDF5 installations when
+`BUILD_RSRS_HDF5=1` is requested. The Rust HDF5 binding currently requires an
+HDF5 1.x installation (for example the cluster's `hdf5/1.14.6` module):
+
+```bash
+BUILD_RSRS_HDF5=1 ./scripts/setup_deps.sh
+```
+
+On Linux, load the HDF5 module first if necessary. On macOS, the script uses
+Homebrew's `hdf5` prefix. HDF5 2.x is rejected with a clear diagnostic rather
+than failing later inside Cargo.
+
+The disk-backed working cache currently stores double-precision formats only:
+real `float64` and complex `complex128`. The Python API rejects `float32` and
+`complex64` HDF5 requests explicitly; use the in-memory sample path for those
+scalar types until conversion-backed storage is implemented.

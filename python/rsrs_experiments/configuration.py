@@ -108,6 +108,10 @@ DEFAULTS: dict[str, Any] = {
     # are inferred as ``square``; mesh-backed operators should state whether
     # their degrees of freedom form a surface or a volume.
     "geometry_class": None,
+    # Sample-budget planner used by the Python preflight.  ``bempp`` is the
+    # historical/default planner; ``tetraleaf`` is optional and requires the
+    # native extension to be built with its feature.
+    "planner_backend": "bempp",
     "sampling_operator": None,
     "sampling_operator_parameters": None,
     "sample_cache": None,
@@ -115,6 +119,10 @@ DEFAULTS: dict[str, Any] = {
     "catalog": None,
     "sampling": {
         "target": 0,
+        # Optional prefix to load from an existing cache.  For fixed-rank
+        # plans this can be checked against the native octree budget before
+        # factorization; tolerance-ranked plans are tested by RSRS itself.
+        "load_count": None,
         "save_samples": True,
         "workers": 1,
         "batch_size": 10,
@@ -153,6 +161,10 @@ DEFAULTS: dict[str, Any] = {
         "rayon_threads_by_level": None,
         "flush_factors": False,
         "store_far": False,
+        "snapshot_tile_columns": None,
+        "maximum_batch_workspace_bytes": None,
+        "tile_scheduling_policy": "parallelism_first",
+        "reuse_worker_workspaces": True,
     },
     "diagnostics": {
         "error_probes": 4,
@@ -170,6 +182,10 @@ DEFAULTS: dict[str, Any] = {
             "application_samples": 10,
             "adjoint_samples": 8,
             "seed": 3701,
+        },
+        "timing": {
+            "include_gmres_pie": False,
+            "runtime_logging": True,
         },
         "gmres": {
             "mode": 0,
@@ -368,12 +384,16 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
             geometry_class=geometry_class,
         ),
     }
+    # Keep planner selection outside the serde RSRS tree configuration.  It is
+    # consumed by the Python sample preflight and must not reach native RSRS.
+    planner_backend = str(rsrs.pop("planner_backend", case.get("planner_backend", "bempp")))
     threads = {
         "factorization_threads": int(rsrs.pop("factorization_threads")),
         "apply_threads": int(rsrs.pop("apply_threads")),
         "rayon_threads_by_level": rsrs.pop("rayon_threads_by_level", None),
     }
-    rsrs.update({"schema_version": 1, "tree": tree, "threads": threads})
+    rsrs.update({"schema_version": 1, "tree": tree, "threads": threads,
+                 "planner_backend": planner_backend})
     sampling = dict(case["sampling"])
     sampling["symmetry"] = _choice("sampling_symmetry", sampling["symmetry"])
     sampling["test_distribution"] = _choice(

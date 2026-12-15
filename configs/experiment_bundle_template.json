@@ -99,7 +99,11 @@
       "factorization_threads": 1,
       "apply_threads": 1,
       "flush_factors": false,
-      "store_far": false
+      "store_far": false,
+      "snapshot_tile_columns": null,
+      "maximum_batch_workspace_bytes": null,
+      "tile_scheduling_policy": "parallelism_first",
+      "reuse_worker_workspaces": true
     },
     "diagnostics": {
       "error_probes": 4,
@@ -117,6 +121,10 @@
         "application_samples": 10,
         "adjoint_samples": 8,
         "seed": 3701
+      },
+      "timing": {
+        "include_gmres_pie": false,
+        "runtime_logging": true
       },
       "gmres": {
         "mode": 3,

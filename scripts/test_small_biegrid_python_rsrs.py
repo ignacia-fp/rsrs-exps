@@ -12,7 +12,7 @@ import numpy as np
 
 from so_kernels import BIEGridOperator, generate_samples
 from bempp_rsrs import InsufficientSamplesError, RsrsOptions, RsrsSession, SampleBundle
-from bempp_rsrs.config import ThreadOptions, TreeOptions
+from rsrs_experiments.runner import _native_rsrs_configuration
 
 
 VARIANTS = (
@@ -50,23 +50,24 @@ def run_case(variant: str, cells: int, sample_count: int, seed: int, rank: int) 
         generated.z_test,
         generated.z_sketch,
     )
-    options = RsrsOptions(
-        oversampling=8,
-        oversampling_diag_blocks=8,
-        min_num_samples=0,
-        initial_num_samples=0,
-        fixed_rank_sampling_mode="Constant",
-        nonsymmetric_id_combination="Concat",
-        tol_id=float(rank),
-        min_rank=1,
-        min_level=1,
-        symmetry="Symmetric" if symmetric else "NoSymm",
-        rank_picking="Min",
-        save_samples=False,
-        load_samples=True,
-        tree=TreeOptions(max_tree_depth=4, leaf_size=8),
-        threads=ThreadOptions(factorization_threads=1, apply_threads=1),
-    )
+    native_mapping, _ = _native_rsrs_configuration({
+        "max_tree_depth": 4,
+        "leaf_size": 8,
+        "tol_id": int(rank),
+        "min_num_samples": 0,
+        "oversampling": 8,
+        "oversampling_diag_blocks": 8,
+        "fixed_rank_sampling_mode": "Constant",
+        "symmetry": "Symmetric" if symmetric else "NoSymm",
+        "rank_picking": "Min",
+        "factorization_threads": 1,
+        "apply_threads": 1,
+        "tol_null": 1.0e-16,
+        "tol_ext_near": 1.0e-16,
+        "tol_diag_ext": 1.0e-16,
+        "planner_backend": "bempp",
+    })
+    options = RsrsOptions.from_mapping(native_mapping)
     session = RsrsSession(operator.points, options, dtype=operator.dtype)
     started = time.perf_counter()
     try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from contextlib import contextmanager
 import gc
 import hashlib
 import json
@@ -20,6 +21,23 @@ from threadpoolctl import threadpool_limits
 from .cache import SampleCache
 from .catalog import default_catalog_path, update_catalog
 from .sampling import ParallelSamplingConfig, sample_operator
+from .timing import write_timing_outputs
+
+
+@contextmanager
+def _native_runtime_logging(enabled: bool):
+    """Enable concise native per-batch/per-level logging for one factorization."""
+    key = "RSRS_RUNTIME_LOG"
+    previous = os.environ.get(key)
+    if enabled:
+        os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 @dataclass(frozen=True)
@@ -33,19 +51,31 @@ class OperatorCache:
 
     def __init__(self) -> None:
         self._values: dict[str, Any] = {}
+        self._assembly_seconds: dict[str, float] = {}
 
     @staticmethod
     def _key(spec: Mapping[str, Any]) -> str:
         return json.dumps(spec, sort_keys=True, separators=(",", ":"), default=str)
 
     def get(self, spec: Mapping[str, Any], factory: Any) -> Any:
+        value, _, _ = self.get_timed(spec, factory)
+        return value
+
+    def get_timed(self, spec: Mapping[str, Any], factory: Any) -> tuple[Any, float, bool]:
         key = self._key(spec)
         if key not in self._values:
+            started = time.perf_counter()
             self._values[key] = factory(dict(spec))
+            elapsed = time.perf_counter() - started
+            self._assembly_seconds[key] = elapsed
             print(f"[experiment] constructed operator cache_key={key}", flush=True)
+            return self._values[key], elapsed, True
         else:
             print(f"[experiment] reusing operator cache_key={key}", flush=True)
-        return self._values[key]
+            return self._values[key], 0.0, False
+
+    def assembly_seconds(self, spec: Mapping[str, Any]) -> float:
+        return self._assembly_seconds.get(self._key(spec), 0.0)
 
 
 class _OptionsView:
@@ -87,12 +117,47 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
         if isinstance(sampling_mode, int):
             sampling_mode = ("PerLevel", "Constant")[sampling_mode]
         sampling_mode = {"perlevel": "per_level", "constant": "constant"}.get(str(sampling_mode).replace("_", "").lower(), "per_level")
+        # ``compile_case`` stores the public RSRS settings in a normalized
+        # nested ``tree`` mapping.  Keep accepting the historical flat form,
+        # but do not silently fall back to depth=16/leaf=None when the nested
+        # form is present.
+        tree_value = value.get("tree", {})
+        if not isinstance(tree_value, Mapping):
+            tree_value = {}
+        maximum_depth = int(
+            value.get(
+                "max_tree_depth",
+                tree_value.get("max_tree_depth", tree_value.get("maximum_depth", 16)),
+            )
+        )
+        leaf_size = value.get("leaf_size", tree_value.get("leaf_size"))
+        minimum_level = int(
+            value.get("min_level", tree_value.get("min_level", tree_value.get("minimum_level", 1)))
+        )
+        thread_value = value.get("threads", {})
+        if not isinstance(thread_value, Mapping):
+            thread_value = {}
+        factorization_threads = int(
+            value.get("factorization_threads", thread_value.get("factorization_threads", 1))
+        )
         batch = {"Joint": "conservative_disjoint_near_fields", "Split": "serial"}.get(str(value.get("fact_type", "Joint")), "conservative_disjoint_near_fields")
         null = str(value.get("null_method", "Projection")).lower()
         native = {
-            "tree": {"maximum_depth": int(value.get("max_tree_depth", 16)), "leaf_size": value.get("leaf_size"), "minimum_level": int(value.get("min_level", 1))},
-            "sampling": {"minimum_rows": int(value.get("min_num_samples", 0)), "oversampling": int(value.get("oversampling", 8)), "diagonal_oversampling": int(value.get("oversampling_diag_blocks", 16)), "fixed_rank_mode": str(sampling_mode).lower(), "fail_if_insufficient": True, "validate_before_factorization": True, "rows": None},
-            "threads": {"rayon_threads": int(value.get("factorization_threads", 1)), "blas_threads": 1, "rayon_threads_by_level": value.get("rayon_threads_by_level")},
+            "tree": {"maximum_depth": maximum_depth, "leaf_size": leaf_size, "minimum_level": minimum_level},
+            "sampling": {
+                "minimum_rows": int(value.get("min_num_samples", 0)),
+                "oversampling": int(value.get("oversampling", 8)),
+                "diagonal_oversampling": int(value.get("oversampling_diag_blocks", 16)),
+                "fixed_rank_mode": str(sampling_mode).lower(),
+                "fail_if_insufficient": bool(value.get("fail_if_insufficient", True)),
+                "validate_before_factorization": True,
+                "rows": value.get("sample_rows"),
+                "snapshot_tile_columns": value.get("snapshot_tile_columns", tree_value.get("snapshot_tile_columns")),
+                "maximum_batch_workspace_bytes": value.get("maximum_batch_workspace_bytes", tree_value.get("maximum_batch_workspace_bytes")),
+                "tile_scheduling_policy": value.get("tile_scheduling_policy", tree_value.get("tile_scheduling_policy", "parallelism_first")),
+                "reuse_worker_workspaces": bool(value.get("reuse_worker_workspaces", True)),
+            },
+            "threads": {"rayon_threads": factorization_threads, "blas_threads": 1, "rayon_threads_by_level": value.get("rayon_threads_by_level", thread_value.get("rayon_threads_by_level"))},
             "rank": rank_selection,
             "parent_rank_policy": parent,
             "id_algorithm": "srrqr" if qr == "srrqr" else "rrqr",
@@ -104,6 +169,9 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
             "diagonal_extraction": {"solver": solver(value.get("diag_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_diag_ext", 1.0e-16)), "absolute_floor": 0.0}},
             "near_pivot": {"method": pivot(value.get("near_pivot_method", value.get("lu_pivot_method", "LuHybrid"))), "shift": 0.0},
             "diagonal_pivot": {"method": pivot(value.get("diag_pivot_method", value.get("diag_pivot_method", "LuHybrid"))), "shift": 0.0},
+            # Python-only planner metadata; stripped before constructing the
+            # low-level native session and retained in the run report.
+            "planner_backend": str(value.get("planner_backend", "bempp")),
         }
     legacy = dict(value)
     threads = dict(native.get("threads", {}))
@@ -193,6 +261,42 @@ def _historical_time_stats(report: Mapping[str, Any]) -> dict[str, Any] | None:
     return payload
 
 
+def _print_rsrs_runtime_statistics(report: Mapping[str, Any]) -> None:
+    """Print the native level/batch statistics while a case is running."""
+
+    rsrs = dict(report.get("rsrs", {}))
+    statistics = dict(rsrs.get("statistics", {}))
+    print(
+        "[rsrs][runtime] "
+        f"samples_used={rsrs.get('max_active_samples_used', rsrs.get('active_samples', 0))} "
+        f"final_active_dofs={rsrs.get('final_active_dofs', 'unknown')} "
+        f"factorization_seconds={report.get('timings_seconds', {}).get('factorization', 0.0):.3f}",
+        flush=True,
+    )
+    levels = statistics.get("levels", rsrs.get("levels", []))
+    for level in levels if isinstance(levels, list) else []:
+        print(
+            "[rsrs][level] "
+            f"level={level.get('level', '?')} boxes={level.get('boxes', '?')} "
+            f"batches={level.get('batches', '?')} "
+            f"active_before={level.get('active_dofs_before', '?')} "
+            f"active_after={level.get('active_dofs_after', '?')} "
+            f"samples={level.get('maximum_sample_rows_used', '?')} "
+            f"seconds={level.get('elapsed_seconds', 0.0):.3f} "
+            f"factor_bytes={level.get('retained_factor_bytes', 0)}",
+            flush=True,
+        )
+    if statistics:
+        print(
+            "[rsrs][totals] "
+            f"id_seconds={statistics.get('tot_id_time', 'unknown')} "
+            f"lu_seconds={statistics.get('tot_lu_time', 'unknown')} "
+            f"sampling_seconds={statistics.get('sampling_time', 'unknown')} "
+            f"extraction_seconds={statistics.get('extraction_time', 'unknown')}",
+            flush=True,
+        )
+
+
 def _process_environment_for_rsrs(
     environment: Mapping[str, Any], execution: Mapping[str, Any]
 ) -> dict[str, str]:
@@ -240,14 +344,22 @@ class _SingleBlasRsrsFactors:
         # modular native binding has distinct transpose and adjoint flags.
         if conjugate or explicit_adjoint:
             transpose = False
+        array = np.asarray(values)
+        native_options = {
+            "transpose": transpose,
+            "adjoint": explicit_adjoint or conjugate,
+            "inverse": bool(options.get("inverse", False)),
+        }
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             with threadpool_limits(limits=self._openmp_threads, user_api="openmp"):
-                return self._factors.matmat(
-                    np.asarray(values),
-                    transpose=transpose,
-                    adjoint=explicit_adjoint or conjugate,
-                    inverse=bool(options.get("inverse", False)),
-                )
+                # The native binding deliberately exposes a matrix interface,
+                # while scipy-style LinearOperator callers use one-dimensional
+                # vectors for matvec.  Route those vectors through the binding's
+                # shape-safe matvec adapter instead of passing a 1-D array to
+                # PyArray<T, 2>.
+                if array.ndim == 1:
+                    return self._factors.matvec(array, **native_options)
+                return self._factors.matmat(array, **native_options)
 
     def matvec(self, values, **options):
         return self.apply(values, **options)
@@ -323,6 +435,8 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
             "configuration",
             "diagnostics_configuration",
             "execution",
+            "assembly",
+            "timing_report",
         )
         if key in report
     }
@@ -358,6 +472,9 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
         solves_report = {**common, "gmres": report["gmres"]}
         write_json(output / "solves_report.json", solves_report)
         print(f"[report] solves={output / 'solves_report.json'}", flush=True)
+    if "timing_report" in report:
+        write_json(output / "timing_report.json", report["timing_report"])
+        print(f"[report] timing={output / 'timing_report.json'}", flush=True)
     print(f"[report] combined={output / 'rsrs_report.json'}", flush=True)
 
 
@@ -1434,8 +1551,17 @@ def run_rsrs(
     sample_limit: int | None = None,
     operator: Any | None = None,
     sampling_operator: Any | None = None,
+    assembly_accounting: Mapping[str, Any] | None = None,
+    sampling_report: Mapping[str, Any] | None = None,
+    timing_options: Mapping[str, Any] | None = None,
 ) -> RsrsRunResult:
-    from bempp_rsrs import RsrsSessionC64, RsrsSessionF64
+    from bempp_rsrs import (
+        RsrsSessionC32,
+        RsrsSessionC64,
+        RsrsSessionF32,
+        RsrsSessionF64,
+        SampleBundle,
+    )
     from so_kernels import create_operator
 
     cache = cache if isinstance(cache, SampleCache) else SampleCache(Path(cache))
@@ -1471,8 +1597,25 @@ def run_rsrs(
     # the operator first can leave the second extension unable to initialise
     # its MPI datatype state in the same Python process.
     dtype = np.dtype(manifest["dtype"])
-    session_type = RsrsSessionC64 if np.issubdtype(dtype, np.complexfloating) else RsrsSessionF64
-    session = session_type(points, json.dumps(native_options))
+    session_type = {
+        np.dtype(np.float32): RsrsSessionF32,
+        np.dtype(np.float64): RsrsSessionF64,
+        np.dtype(np.complex64): RsrsSessionC32,
+        np.dtype(np.complex128): RsrsSessionC64,
+    }.get(dtype)
+    if session_type is None:
+        raise TypeError(
+            "sample caches must use float32, float64, complex64, or complex128; "
+            f"got {dtype}"
+        )
+    native_session_options = dict(native_options)
+    native_session_options.pop("planner_backend", None)
+    if isinstance(native_session_options.get("tree"), Mapping):
+        native_session_options["tree"] = {
+            key: value for key, value in native_session_options["tree"].items()
+            if key not in {"planner_backend", "backend"}
+        }
+    session = session_type(points, json.dumps(native_session_options))
     operator = operator or provided_sampling_operator or create_operator(target_operator_spec)
     expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
     if tuple(operator.shape) != expected_shape:
@@ -1500,6 +1643,27 @@ def run_rsrs(
                 f"{available_sample_count}"
             )
     loaded_sample_count = min(available_sample_count, sample_limit or available_sample_count)
+    planner_backend = str(native_options.get("planner_backend", "bempp")).lower()
+    if planner_backend in {"tetraleaf", "tetra", "tetraleaf_octree"}:
+        from bempp_rsrs import sample_plan
+        preflight_plan = sample_plan(points, native_options, requested_rows=loaded_sample_count)
+        required_sample_count = int(preflight_plan["required_rows"])
+    else:
+        required_sample_count = int(session.required_sample_rows)
+    rank_mode = str(dict(native_options.get("rank", {})).get("type", "tolerance")).lower()
+    if rank_mode == "fixed":
+        preflight = "sufficient" if loaded_sample_count >= required_sample_count else "insufficient"
+        print(
+            "[experiment] fixed-rank sample preflight "
+            f"required={required_sample_count} selected={loaded_sample_count} decision={preflight}",
+            flush=True,
+        )
+    else:
+        print(
+            "[experiment] tolerance-rank sample preflight "
+            f"selected={loaded_sample_count} decision=runtime_check",
+            flush=True,
+        )
     print(
         f"[experiment] loading samples cache={cache.path} "
         f"available={available_sample_count} selected={loaded_sample_count}",
@@ -1597,46 +1761,50 @@ def run_rsrs(
     sample_handoff_seconds = None
     sample_cleanup_seconds = None
     factorization_only_seconds = None
+    runtime_logging = bool(dict(timing_options or {}).get("runtime_logging", True))
     try:
         # RSRS owns its Rayon pool through ``factorization_threads``. Limit
         # BLAS/OpenMP libraries only for this section, then restore their
         # process settings before target-operator errors and GMRES begin.
-        with threadpool_limits(
-            limits=factorization_blas_threads, user_api="blas"
-        ):
+        with _native_runtime_logging(runtime_logging):
             with threadpool_limits(
-                limits=factorization_openmp_threads, user_api="openmp"
+                limits=factorization_blas_threads, user_api="blas"
             ):
-                handoff_started = time.perf_counter()
-                if sample_handoff_mode == "sketches":
-                    factors = session.factorize_sketches(
-                        sketch_inputs["y_sketch"],
-                        sketch_inputs["y_seed"],
-                        sketch_inputs["z_sketch"],
-                        sketch_inputs["z_seed"] if sketch_inputs["z_sketch"] is not None else None,
-                        sketch_inputs["z_adjoint"],
-                    )
-                else:
-                    factors = session.factorize(
-                        samples.y_test,
-                        samples.y_sketch,
-                        samples.z_test,
-                        samples.z_sketch,
-                    )
-                factorization_only_seconds = time.perf_counter() - handoff_started
-                sample_handoff_seconds = factorization_only_seconds
+                with threadpool_limits(
+                    limits=factorization_openmp_threads, user_api="openmp"
+                ):
+                    handoff_started = time.perf_counter()
+                    if sample_handoff_mode == "sketches":
+                        factors = session.factorize_sketches(
+                            sketch_inputs["y_sketch"],
+                            sketch_inputs["y_seed"],
+                            sketch_inputs["z_sketch"],
+                            sketch_inputs["z_seed"] if sketch_inputs["z_sketch"] is not None else None,
+                            sketch_inputs["z_adjoint"],
+                        )
+                    else:
+                        factors = session.factorize_bundle(
+                            SampleBundle(
+                                samples.y_test,
+                                samples.y_sketch,
+                                samples.z_test,
+                                samples.z_sketch,
+                            )
+                        )
+                    factorization_only_seconds = time.perf_counter() - handoff_started
+                    sample_handoff_seconds = factorization_only_seconds
 
-                cleanup_started = time.perf_counter()
-                if sample_handoff_mode == "arrays":
-                    del samples
-                gc.collect()
-                sample_cleanup_seconds = time.perf_counter() - cleanup_started
-                print(
-                    "[experiment] native sample handoff/factorization complete; released Python buffers "
-                    f"handoff_seconds={sample_handoff_seconds:.3f} "
-                    f"cleanup_seconds={sample_cleanup_seconds:.3f}",
-                    flush=True,
-                )
+                    cleanup_started = time.perf_counter()
+                    if sample_handoff_mode == "arrays":
+                        del samples
+                    gc.collect()
+                    sample_cleanup_seconds = time.perf_counter() - cleanup_started
+                    print(
+                        "[experiment] native sample handoff/factorization complete; released Python buffers "
+                        f"handoff_seconds={sample_handoff_seconds:.3f} "
+                        f"cleanup_seconds={sample_cleanup_seconds:.3f}",
+                        flush=True,
+                    )
 
     except RuntimeError as error:
         if "sample" not in str(error).lower():
@@ -1705,6 +1873,7 @@ def run_rsrs(
         "cache": str(cache.path),
         "operator": target_operator_spec,
         "sampling_operator": reported_sampling_operator_spec,
+        "assembly": dict(assembly_accounting or {}),
         # The modular RSRS binding intentionally keeps factor metadata in
         # ``report_json`` rather than exposing duplicate Python properties.
         # Session/dtype are already authoritative here, so do not require the
@@ -1720,6 +1889,7 @@ def run_rsrs(
             "gmres": gmres_configuration,
             "spectral": spectral_configuration,
             "historical_errors": historical_configuration,
+            "timing": dict(timing_options or {}),
         },
         "execution": {
             "factorization_thread_policy": "fixed_blas_one",
@@ -1744,6 +1914,7 @@ def run_rsrs(
             "factorization_only": factorization_only_seconds,
         },
     }
+    _print_rsrs_runtime_statistics(report)
 
     def persist_report() -> None:
         _write_report_files(output, report)
@@ -1870,6 +2041,17 @@ def run_rsrs(
         }
     )
     report["timings_seconds"]["error_computation"] = error_seconds
+    timing_configuration = dict(
+        report.get("diagnostics_configuration", {}).get("timing", {})
+    )
+    timing_report = write_timing_outputs(
+        output,
+        report,
+        sampling_report=sampling_report,
+        assembly=assembly_accounting,
+        include_gmres_pie=bool(timing_configuration.get("include_gmres_pie", False)),
+    )
+    report["timing_report"] = timing_report
     persist_report()
     if target_openmp_limiter is not None:
         target_openmp_limiter.restore_original_limits()
@@ -1923,9 +2105,14 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     gmres_options = dict(diagnostics.pop("gmres", {}))
     spectral_options = dict(diagnostics.pop("spectral", {}))
     historical_options = dict(diagnostics.pop("historical_errors", {}))
+    timing_options = dict(diagnostics.pop("timing", {}))
+    if diagnostics:
+        raise ValueError(f"unknown diagnostics options: {sorted(diagnostics)}")
     gmres_mode = str(gmres_options.get("mode", "none"))
     if gmres_mode == "unpreconditioned":
-        operator = operator_cache.get(operator_spec, create_operator)
+        operator, assembly_seconds, constructed = operator_cache.get_timed(
+            operator_spec, create_operator
+        )
         gmres_result, solution_arrays = _gmres_report(
             operator,
             None,
@@ -1957,6 +2144,20 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             "case_fingerprint": case_fingerprint,
             "operator": operator_spec,
             "sampling_operator": sampling_operator_spec,
+            "assembly": {
+                "target": {
+                    "seconds": assembly_seconds,
+                    "counted_seconds": assembly_seconds if constructed else 0.0,
+                    "unique_seconds": operator_cache.assembly_seconds(operator_spec),
+                    "constructed": constructed,
+                },
+                "sampling": {
+                    "seconds": 0.0,
+                    "counted_seconds": 0.0,
+                    "unique_seconds": 0.0,
+                    "constructed": False,
+                },
+            },
             "gmres": gmres_result,
         }
         _write_report_files(output, report)
@@ -2027,8 +2228,38 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             )
         if sampling:
             raise ValueError(f"unknown sampling options: {sorted(sampling)}")
-        target_operator = operator_cache.get(operator_spec, create_operator)
-        sampling_operator = operator_cache.get(sampling_operator_spec, create_operator) if sampling_operator_spec != operator_spec else target_operator
+        target_operator, target_assembly_seconds, target_constructed = operator_cache.get_timed(
+            operator_spec, create_operator
+        )
+        if sampling_operator_spec != operator_spec:
+            sampling_operator, sampling_assembly_seconds, sampling_constructed = operator_cache.get_timed(
+                sampling_operator_spec, create_operator
+            )
+        else:
+            sampling_operator = target_operator
+            sampling_assembly_seconds = 0.0
+            sampling_constructed = False
+        sampling_report = None
+        sampling_report_path = cache_path / "sampling_report.json"
+        if sampling_report_path.is_file():
+            try:
+                sampling_report = json.loads(sampling_report_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                sampling_report = None
+        assembly_accounting = {
+            "target": {
+                "seconds": target_assembly_seconds,
+                "counted_seconds": target_assembly_seconds if target_constructed else 0.0,
+                "unique_seconds": operator_cache.assembly_seconds(operator_spec),
+                "constructed": target_constructed,
+            },
+            "sampling": {
+                "seconds": sampling_assembly_seconds,
+                "counted_seconds": sampling_assembly_seconds if sampling_constructed else 0.0,
+                "unique_seconds": operator_cache.assembly_seconds(sampling_operator_spec),
+                "constructed": sampling_constructed,
+            },
+        }
         return run_rsrs(
             cache_path,
             definition.get("rsrs", {}),
@@ -2048,6 +2279,9 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             sample_limit=sample_limit,
             operator=target_operator,
             sampling_operator=sampling_operator,
+            assembly_accounting=assembly_accounting,
+            sampling_report=sampling_report,
+            timing_options=timing_options,
         )
     finally:
         if temporary_cache is not None:
