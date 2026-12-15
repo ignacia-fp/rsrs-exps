@@ -233,26 +233,51 @@ class _SingleBlasRsrsFactors:
         return getattr(self._factors, name)
 
     def apply(self, values, **options):
+        transpose = bool(options.get("transpose", False))
+        conjugate = bool(options.get("conjugate", False))
+        explicit_adjoint = bool(options.get("adjoint", False))
+        # Older runner code used transpose+conjugate for an adjoint. The
+        # modular native binding has distinct transpose and adjoint flags.
+        if conjugate or explicit_adjoint:
+            transpose = False
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             with threadpool_limits(limits=self._openmp_threads, user_api="openmp"):
                 return self._factors.matmat(
                     np.asarray(values),
-                    transpose=bool(options.get("transpose", False)),
-                    adjoint=bool(options.get("adjoint", False)),
+                    transpose=transpose,
+                    adjoint=explicit_adjoint or conjugate,
                     inverse=bool(options.get("inverse", False)),
                 )
 
-    def matvec(self, values):
-        return self.apply(values)
+    def matvec(self, values, **options):
+        return self.apply(values, **options)
 
-    def matmat(self, values):
-        return self.apply(values)
+    def matmat(self, values, **options):
+        return self.apply(values, **options)
 
     def inverse_matvec(self, values):
         return self.apply(values, inverse=True)
 
     def inverse_matmat(self, values):
         return self.apply(values, inverse=True)
+
+    def transpose_matvec(self, values):
+        return self.apply(values, transpose=True)
+
+    def transpose_matmat(self, values):
+        return self.apply(values, transpose=True)
+
+    def inverse_transpose_matvec(self, values):
+        return self.apply(values, transpose=True, inverse=True)
+
+    def inverse_transpose_matmat(self, values):
+        return self.apply(values, transpose=True, inverse=True)
+
+    def adjoint_matvec(self, values, *, inverse=False):
+        return self.apply(values, conjugate=True, inverse=inverse)
+
+    def adjoint_matmat(self, values, *, inverse=False):
+        return self.apply(values, conjugate=True, inverse=inverse)
 
     def aslinearoperator(self, *, inverse: bool = False) -> LinearOperator:
         dimension = int(self.dimension)
@@ -263,10 +288,10 @@ class _SingleBlasRsrsFactors:
             matvec=lambda values: self.apply(values, inverse=inverse),
             matmat=lambda values: self.apply(values, inverse=inverse),
             rmatvec=lambda values: self.apply(
-                values, transpose=True, conjugate=True, inverse=inverse
+                values, conjugate=True, inverse=inverse
             ),
             rmatmat=lambda values: self.apply(
-                values, transpose=True, conjugate=True, inverse=inverse
+                values, conjugate=True, inverse=inverse
             ),
         )
 
@@ -1160,10 +1185,8 @@ def _errors(
     adjoint_test = adjoint_rng.standard_normal((dimension, 2 * adjoint_width)).astype(dtype)
     if np.issubdtype(dtype, np.complexfloating):
         adjoint_test += 1j * adjoint_rng.standard_normal(adjoint_test.shape)
-    factor_adjoint = lambda x: factors.apply(x, transpose=True, conjugate=True)
-    inverse_adjoint = lambda x: factors.apply(
-        x, transpose=True, conjugate=True, inverse=True
-    )
+    factor_adjoint = lambda x: factors.apply(x, conjugate=True)
+    inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
     metrics["adjoint_consistency_error"] = emit_result(
         "adjoint_consistency_error",
         timed_operation(
@@ -1342,11 +1365,9 @@ def _errors(
                 return value
 
             factor_apply = lambda x: factors.matmat(x)
-            factor_adjoint = lambda x: factors.apply(x, transpose=True, conjugate=True)
+            factor_adjoint = lambda x: factors.apply(x, conjugate=True)
             inverse_apply = lambda x: factors.inverse_matmat(x)
-            inverse_adjoint = lambda x: factors.apply(
-                x, transpose=True, conjugate=True, inverse=True
-            )
+            inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
             operator_apply = lambda x: _apply(operator, x)
             operator_adjoint = lambda x: _adjoint_apply(operator, x)
             difference_apply = lambda x: factor_apply(x) - operator_apply(x)
@@ -1684,8 +1705,12 @@ def run_rsrs(
         "cache": str(cache.path),
         "operator": target_operator_spec,
         "sampling_operator": reported_sampling_operator_spec,
-        "dimension": factors.dimension,
-        "dtype": str(factors.dtype),
+        # The modular RSRS binding intentionally keeps factor metadata in
+        # ``report_json`` rather than exposing duplicate Python properties.
+        # Session/dtype are already authoritative here, so do not require the
+        # richer legacy factor wrapper API.
+        "dimension": int(session.dimension),
+        "dtype": str(dtype),
         "sample_count": loaded_sample_count,
         "available_sample_count": available_sample_count,
         "configuration": native_options,
@@ -1710,7 +1735,7 @@ def run_rsrs(
             "target_numba_threads": target_numba_threads,
             "sample_handoff": sample_handoff_mode,
         },
-        "rsrs": factors.report,
+        "rsrs": json.loads(factors.report_json),
         "timings_seconds": {
             # Retain the original aggregate field for report compatibility.
             "factorization": factorization_seconds,
