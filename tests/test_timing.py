@@ -33,6 +33,18 @@ def test_break_even_uses_setup_and_mean_rhs_costs():
     assert timing["break_even_rhs"]["direct_rsrs_inverse"] == 1
 
 
+def test_break_even_uses_shared_unpreconditioned_records():
+    report = _report()
+    report["gmres"]["solves"].pop("unpreconditioned")
+    report["shared_unpreconditioned_gmres"] = {
+        "source": "shared/solutions.h5",
+        "solves": {"unpreconditioned": [{"seconds": 20.0}, {"seconds": 22.0}]},
+    }
+    timing = build_timing_report(report)
+    assert timing["per_rhs_seconds"]["unpreconditioned_gmres"] == 21.0
+    assert timing["break_even_rhs"]["preconditioned_gmres"] == 1
+
+
 def test_timing_outputs_write_optional_gmres_pie(tmp_path):
     timing = write_timing_outputs(
         tmp_path, _report(), sampling_report={"total_seconds": 7.0}, include_gmres_pie=True

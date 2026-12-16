@@ -17,7 +17,7 @@ RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
 # Pin the Python extension to the exact modular-RSRS commit used by the
 # current local checkout.  Users can override this explicitly when testing a
 # different revision.
-RSRS_REPO_REF="${RSRS_REPO_REF:-51fb858}"
+RSRS_REPO_REF="${RSRS_REPO_REF:-51fb8589e67b9f985e37b12896d9ad1ffa651d11}"
 SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
 SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
@@ -35,7 +35,17 @@ RSRS_BLAS_LIB_DIR="${RSRS_BLAS_LIB_DIR:-}"
 if [ "$ENABLE_EXAFMM" = "auto" ]; then
   case "$(uname -s)" in
     Darwin) ENABLE_EXAFMM=0 ;;
-    *) ENABLE_EXAFMM=1 ;;
+    *)
+      case "$(uname -m)" in
+        aarch64|arm64)
+          # The checked-out ExaFMM-T release requires x86 SIMD intrinsics.
+          # KiFMM and the Python tests remain usable on ARM; callers can
+          # override this with ENABLE_EXAFMM=1 when supplying an ARM port.
+          ENABLE_EXAFMM=0
+          ;;
+        *) ENABLE_EXAFMM=1 ;;
+      esac
+      ;;
   esac
 fi
 
@@ -82,7 +92,12 @@ ensure_git_checkout() {
   fi
   echo "[setup] Fetching $label at $ref into $path"
   mkdir -p "$(dirname "$path")"
-  git clone --filter=blob:none --branch "$ref" "$url" "$path"
+  # ``ref`` may be a branch/tag or an exact commit.  ``git clone --branch``
+  # rejects commit hashes, so clone first and resolve the requested ref in a
+  # second step.  This also makes pinned installs reproducible.
+  git clone --filter=blob:none "$url" "$path"
+  git -C "$path" fetch --no-tags origin "$ref"
+  git -C "$path" checkout --detach "$ref"
 }
 
 if [ "$INIT_SUBMODULES" = "1" ] && [ -f "$REPO_ROOT/.gitmodules" ]; then

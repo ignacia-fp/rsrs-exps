@@ -42,6 +42,55 @@ def test_numbered_options_compile_to_python_case():
     )
 
 
+def test_native_batching_and_rank_selection_options_are_exposed():
+    case = compile_case(
+        base_case(
+            rsrs={
+                "tol_id": 1.0e-4,
+                "batching_strategy": 1,
+                "rank_selection": 3,
+                "minimum_rank": 4,
+            }
+        ),
+        name="native-options",
+    )
+    assert case["rsrs"]["batching_strategy"] == "target_near_fields"
+    assert case["rsrs"]["rank_selection"] == "tolerance_with_minimum_rank"
+    assert case["rsrs"]["minimum_rank"] == 4
+
+
+def test_native_rank_mapping_is_preserved():
+    case = compile_case(
+        base_case(
+            rsrs={
+                "rank_selection": {"type": "frobenius_tolerance", "tolerance": 1.0e-5}
+            }
+        ),
+        name="native-rank-mapping",
+    )
+    assert case["rsrs"]["rank_selection"] == {
+        "type": "frobenius_tolerance",
+        "tolerance": 1.0e-5,
+    }
+
+
+def test_runner_maps_native_batching_and_rank_policies():
+    native, _ = runner._native_rsrs_configuration(
+        {
+            "tol_id": 1.0e-4,
+            "rank_selection": "tolerance_with_maximum_rank",
+            "maximum_rank": 32,
+            "batching_strategy": "TargetNearFields",
+        }
+    )
+    assert native["rank"] == {
+        "type": "tolerance_with_maximum_rank",
+        "tolerance": 1.0e-4,
+        "maximum_rank": 32,
+    }
+    assert native["batching_strategy"] == "target_near_fields"
+
+
 @pytest.mark.parametrize(
     ("geometry_class", "expected"),
     (("square", 240), ("surface", 360), ("volume", 480)),

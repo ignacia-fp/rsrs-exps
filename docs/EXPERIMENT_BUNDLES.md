@@ -208,6 +208,51 @@ cache identity, resumption checks, manifests, and validation. Existing
 `gaussian_seed_sequence` caches retain their historical NumPy regeneration
 path; new caches use the counter-based recipe shared by Rust and Python.
 
+## Operator and RSRS configuration
+
+Bempp-cl FMM and quadrature settings are ordinary operator parameters.  The
+target and sampling operators may therefore use different settings, for
+example `expansion_order`, `ncrit`, `fmm_depth`, `near_field_representation`,
+`regular_quadrature`, and `singular_quadrature`.
+
+The RSRS adapter accepts the native configuration sections as well as the
+historical flat names.  The supported native sections are `tree`, `sampling`,
+`threads`, `io`, `checkpoint`, `factor_storage`, `rank`,
+`parent_rank_policy`, `id_algorithm`, `srrqr_coefficient_bound`, `symmetry`,
+`batching_strategy`, `null_space`, `near_extraction`,
+`diagonal_extraction`, `near_pivot`, and `diagonal_pivot`.
+
+Tiling is configured with these `rsrs` keys in the public case format:
+
+```json
+"rsrs": {
+  "snapshot_tile_columns": 512,
+  "maximum_batch_workspace_gib": 8,
+  "maximum_batch_workspace_fraction": null,
+  "tile_scheduling_policy": "parallelism_first",
+  "reuse_worker_workspaces": true,
+  "near_pivot_method": "LuHybrid",
+  "near_pivot_shift": 0.0,
+  "diagonal_pivot_method": "LuHybrid",
+  "diagonal_pivot_shift": 0.0,
+  "io": {"asynchronous": false, "prefetch_blocks": 2},
+  "checkpoint": "full_level",
+  "factor_storage": {"mode": "in_memory"}
+}
+```
+
+`parallelism_first` is the default; `memory_first` keeps fewer tiles resident.
+An explicit byte/GiB cap takes precedence over a memory fraction.
+
+The numbered option catalogs also expose the native algorithm choices without
+requiring users to remember serde spellings: batching is `historical_active_near_fields`,
+`target_near_fields`, `conservative_disjoint_near_fields`, or `serial`; rank
+selection is `tolerance`, `fixed`, `frobenius_tolerance`,
+`tolerance_with_minimum_rank`, or `tolerance_with_maximum_rank`; least-squares
+extraction is LU, SVD, or Cholesky; and pivoting is LuHybrid, Lu, or
+DirectInverse.  `srrqr_coefficient_bound`, `sample_rows`, and
+`fail_if_insufficient` are available for the corresponding native controls.
+
 For a large cache, `sampling.load_count` limits factorisation to the first N
 validated rows without modifying the cache. This is useful when one cache was
 generated for several ID tolerances: each case can load only its expected

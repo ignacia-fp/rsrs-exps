@@ -62,15 +62,34 @@ CATALOGS: dict[str, dict[int, Choice]] = {
     "block_extraction": {
         0: Choice("LuLstSq", "LU regularised least squares"),
         1: Choice("Svd", "SVD least squares"),
+        2: Choice("Cholesky", "Cholesky least squares for positive-definite systems"),
+    },
+    "pivot": {
+        0: Choice("LuHybrid", "hybrid LU pivoting"),
+        1: Choice("Lu", "standard LU pivoting"),
+        2: Choice("DirectInverse", "direct inverse pivot solve"),
     },
     "qr": {0: Choice("RRQR", "rank-revealing QR"), 1: Choice("SRRQR", "strong RRQR")},
     "rank_picking": {
         i: Choice(value, value)
         for i, value in enumerate(("Min", "Max", "Avg", "Mid", "DoubleMin", "Tol"))
     },
+    "rank_selection": {
+        0: Choice("tolerance", "select rank from the ID tolerance"),
+        1: Choice("fixed", "use the prescribed fixed rank"),
+        2: Choice("frobenius_tolerance", "select rank using a Frobenius tail tolerance"),
+        3: Choice("tolerance_with_minimum_rank", "tolerance selection with a rank floor"),
+        4: Choice("tolerance_with_maximum_rank", "tolerance selection with a rank ceiling"),
+    },
     "factorization": {
         0: Choice("Split", "split factorisation"),
         1: Choice("Joint", "joint factorisation"),
+    },
+    "batching": {
+        0: Choice("historical_active_near_fields", "historical launched-box near-field coloring"),
+        1: Choice("target_near_fields", "target-near-field coloring"),
+        2: Choice("conservative_disjoint_near_fields", "full disjoint near-field coloring"),
+        3: Choice("serial", "one cycle per batch"),
     },
     "fixed_rank_sampling": {
         0: Choice("PerLevel", "per-level sample budget"),
@@ -154,7 +173,19 @@ DEFAULTS: dict[str, Any] = {
         "qr_method": 0,
         "near_block_extraction_method": 0,
         "diag_block_extraction_method": 0,
+        "near_pivot_method": 0,
+        "diagonal_pivot_method": 0,
+        # Historical spellings remain accepted as aliases.
+        "lu_pivot_method": 0,
+        "diag_pivot_method": 0,
+        "srrqr_coefficient_bound": 2.0,
+        "fail_if_insufficient": True,
+        "sample_rows": None,
         "rank_picking": 0,
+        "rank_selection": None,
+        "minimum_rank": None,
+        "maximum_rank": None,
+        "batching_strategy": None,
         "fact_type": 1,
         "factorization_threads": 1,
         "apply_threads": 1,
@@ -163,8 +194,18 @@ DEFAULTS: dict[str, Any] = {
         "store_far": False,
         "snapshot_tile_columns": None,
         "maximum_batch_workspace_bytes": None,
+        "maximum_batch_workspace_gib": None,
+        "maximum_batch_workspace_fraction": None,
+        "workspace_memory_bytes": None,
+        "workspace_block_columns": None,
+        "adaptive_workspace": None,
         "tile_scheduling_policy": "parallelism_first",
         "reuse_worker_workspaces": True,
+        "near_pivot_shift": 0.0,
+        "diagonal_pivot_shift": 0.0,
+        "io": {},
+        "checkpoint": "full_level",
+        "factor_storage": {"mode": "in_memory"},
     },
     "diagnostics": {
         "error_probes": 30,
@@ -369,10 +410,23 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
         ("qr_method", "qr"),
         ("near_block_extraction_method", "block_extraction"),
         ("diag_block_extraction_method", "block_extraction"),
+        ("near_pivot_method", "pivot"),
+        ("diagonal_pivot_method", "pivot"),
+        ("lu_pivot_method", "pivot"),
+        ("diag_pivot_method", "pivot"),
         ("rank_picking", "rank_picking"),
+        ("rank_selection", "rank_selection"),
         ("fact_type", "factorization"),
     ):
-        rsrs[key] = _choice(catalog, rsrs[key])
+        # ``None`` means retain the historical inference (tol_id determines
+        # fixed versus tolerance rank selection, and fact_type determines the
+        # legacy batching policy).
+        if isinstance(rsrs[key], Mapping):
+            continue
+        if rsrs[key] is not None:
+            rsrs[key] = _choice(catalog, rsrs[key])
+    if rsrs.get("batching_strategy") is not None:
+        rsrs["batching_strategy"] = _choice("batching", rsrs["batching_strategy"])
     geometry_class = case["geometry_class"]
     if geometry_class is None and operator_spec["operator_type"].startswith("biegrid_"):
         geometry_class = "square"

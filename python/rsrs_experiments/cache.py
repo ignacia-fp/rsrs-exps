@@ -12,6 +12,32 @@ import numpy as np
 
 
 FAMILIES = ("y_test", "y_sketch", "z_test", "z_sketch")
+
+
+def _load_legacy_family(directory: Path, prefix: str, *, max_rows: int | None = None) -> np.ndarray:
+    """Read one historical multipart HDF5 family without the old binding API."""
+    try:
+        import h5py
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise ImportError("legacy RSRS sample caches require h5py") from exc
+    parts: list[np.ndarray] = []
+    rows: int | None = None
+    for path in sorted(directory.glob(f"{prefix}_file.*.h5")):
+        with h5py.File(path, "r") as file:
+            shape = tuple(int(value) for value in np.asarray(file.attrs["shape"]).reshape(-1))
+            if len(shape) != 2:
+                raise ValueError(f"invalid legacy sample shape {shape} in {path}")
+            rows = shape[0] if rows is None else rows
+            if rows != shape[0]:
+                raise ValueError(f"inconsistent legacy row count in {path}")
+            real = np.asarray(file["real"])
+            values = real if "imag" not in file else real + 1j * np.asarray(file["imag"])
+            columns = values.size // rows
+            parts.append(np.asarray(values).reshape(columns, rows).T)
+    if not parts or rows is None:
+        raise FileNotFoundError(f"no legacy parts for {prefix} in {directory}")
+    result = np.concatenate(parts, axis=1)
+    return result if max_rows is None else result[: int(max_rows)]
 TEST_DISTRIBUTIONS = (
     "gaussian",
     "circular_complex_gaussian",
@@ -311,12 +337,10 @@ class SampleCache:
                 raise ValueError("max_rows must be positive")
             sample_count = min(sample_count, int(max_rows))
         if manifest.get("format") == "legacy_multipart_hdf5":
-            from bempp_rsrs.cache import load_family
-
             legacy = Path(manifest["legacy_directory"])
             names = FAMILIES if manifest["has_z"] else FAMILIES[:2]
             return {
-                name: load_family(legacy, f"{name}_file", max_rows=sample_count)
+                name: _load_legacy_family(legacy, name, max_rows=sample_count)
                 for name in names
             }
         names = FAMILIES if manifest["has_z"] else FAMILIES[:2]
@@ -357,14 +381,14 @@ class SampleCache:
         return {name: values[name] for name in names}
 
     def sample_bundle(self, *, max_rows: int | None = None):
-        from bempp_rsrs import SampleBundle, load_sample_bundle
+        from bempp_rsrs import SampleBundle
 
         legacy = self.legacy_directory
         if legacy is not None and not (self.path / "manifest.json").is_file():
-            bundle = load_sample_bundle(
-                legacy,
-                require_z=self.manifest["has_z"],
-                max_rows=max_rows,
+            values = self.arrays(max_rows=max_rows)
+            bundle = SampleBundle(
+                values["y_test"], values["y_sketch"],
+                values.get("z_test"), values.get("z_sketch"),
             )
             if bundle.z_test is None or not np.iscomplexobj(bundle.y_test):
                 return bundle

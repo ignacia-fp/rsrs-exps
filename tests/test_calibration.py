@@ -17,8 +17,12 @@ def test_calibration_writes_profile(tmp_path: Path):
     threads, metadata = calibrated_blas_threads(
         tmp_path / "profile.json", kernel="qr", size=16, fallback=3
     )
-    assert threads == 3
-    assert metadata["applied"] is False
+    if profile["thread_control_supported"]:
+        assert threads == 1
+        assert metadata["applied"] is True
+    else:
+        assert threads == 3
+        assert metadata["applied"] is False
     threads, metadata = calibrated_blas_threads(
         tmp_path / "profile.json",
         kernel="qr",
@@ -27,4 +31,5 @@ def test_calibration_writes_profile(tmp_path: Path):
         allow_unverified_backend=True,
     )
     assert threads == 1
-    assert metadata["verification_mode"] == "empirical"
+    expected_mode = "verified" if profile["thread_control_supported"] else "empirical"
+    assert metadata["verification_mode"] == expected_mode

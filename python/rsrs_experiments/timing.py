@@ -68,6 +68,15 @@ def build_timing_report(
 
     solves = dict(report.get("gmres", {})).get("solves", {})
     no_prec = _mean_seconds(solves.get("unpreconditioned"))
+    # Bundles intentionally run the expensive unpreconditioned solve once.
+    # Later cases carry the shared solve records in this field (or in the
+    # nested GMRES mapping), so their break-even calculation remains complete
+    # even though their local GMRES mode is preconditioned-only.
+    shared = report.get("shared_unpreconditioned_gmres")
+    if no_prec is None and isinstance(shared, Mapping):
+        no_prec = _mean_seconds(shared.get("solves", {}).get("unpreconditioned"))
+    elif no_prec is None and isinstance(shared, list):
+        no_prec = _mean_seconds(shared)
     precond = _mean_seconds(solves.get("preconditioned"))
     direct = _mean_seconds(dict(report.get("gmres", {})).get("direct_rsrs_inverse"))
     setup = target_assembly + sampling_assembly + factorization_seconds

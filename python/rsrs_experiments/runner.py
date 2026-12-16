@@ -106,7 +106,30 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
         if isinstance(old_symmetry, int):
             old_symmetry = ("NoSymm", "Symmetric", "Hermitian")[old_symmetry]
         rank = value.get("tol_id", 1.0e-6)
-        rank_selection = {"type": "fixed", "rank": int(rank)} if isinstance(rank, int) and not isinstance(rank, bool) else {"type": "tolerance", "tolerance": float(rank)}
+        requested_rank = value.get("rank_selection")
+        if isinstance(requested_rank, Mapping):
+            # Native callers may provide the serde-shaped rank section
+            # directly.  This keeps the Python case format from losing new
+            # native rank policies as the Rust API evolves.
+            rank_selection = dict(requested_rank)
+        else:
+            rank_name = str(requested_rank or "").replace("-", "_").lower()
+            if rank_name in {"fixed", "fixed_rank"}:
+                rank_selection = {"type": "fixed", "rank": int(rank)}
+            elif rank_name in {"frobenius", "frobenius_tolerance", "frobenius_tolerance_rank"}:
+                rank_selection = {"type": "frobenius_tolerance", "tolerance": float(rank)}
+            elif rank_name in {"tolerance_with_minimum_rank", "minimum_rank"}:
+                minimum = value.get("minimum_rank", value.get("min_rank"))
+                if minimum is None:
+                    raise ValueError("minimum_rank is required for tolerance_with_minimum_rank")
+                rank_selection = {"type": "tolerance_with_minimum_rank", "tolerance": float(rank), "minimum_rank": int(minimum)}
+            elif rank_name in {"tolerance_with_maximum_rank", "maximum_rank"}:
+                maximum = value.get("maximum_rank")
+                if maximum is None:
+                    raise ValueError("maximum_rank is required for tolerance_with_maximum_rank")
+                rank_selection = {"type": "tolerance_with_maximum_rank", "tolerance": float(rank), "maximum_rank": int(maximum)}
+            else:
+                rank_selection = {"type": "fixed", "rank": int(rank)} if isinstance(rank, int) and not isinstance(rank, bool) else {"type": "tolerance", "tolerance": float(rank)}
         parent = {"Min": "minimum", "Max": "maximum", "Avg": "average", "Mid": "midpoint", "DoubleMin": "double_minimum", "Tol": "tolerance"}.get(str(value.get("rank_picking", "Min")), "minimum")
         qr = str(value.get("qr_method", "RRQR")).lower()
         def solver(name: Any) -> str:
@@ -140,8 +163,22 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
         factorization_threads = int(
             value.get("factorization_threads", thread_value.get("factorization_threads", 1))
         )
-        batch = {"Joint": "conservative_disjoint_near_fields", "Split": "serial"}.get(str(value.get("fact_type", "Joint")), "conservative_disjoint_near_fields")
+        batch_value = value.get("batching_strategy")
+        if batch_value is None:
+            batch = {"Joint": "conservative_disjoint_near_fields", "Split": "serial"}.get(str(value.get("fact_type", "Joint")), "conservative_disjoint_near_fields")
+        elif isinstance(batch_value, int):
+            batch = ("historical_active_near_fields", "target_near_fields", "conservative_disjoint_near_fields", "serial")[batch_value]
+        else:
+            batch = str(batch_value).replace("-", "_").lower()
+            batch = {
+                "historicalactivenearfields": "historical_active_near_fields",
+                "targetnearfields": "target_near_fields",
+                "conservativedisjointnearfields": "conservative_disjoint_near_fields",
+            }.get(batch.replace("_", ""), batch)
         null = str(value.get("null_method", "Projection")).lower()
+        checkpoint = value.get("checkpoint") or "full_level"
+        if isinstance(checkpoint, str):
+            checkpoint = {"type": checkpoint}
         native = {
             "tree": {"maximum_depth": maximum_depth, "leaf_size": leaf_size, "minimum_level": minimum_level},
             "sampling": {
@@ -152,8 +189,13 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
                 "fail_if_insufficient": bool(value.get("fail_if_insufficient", True)),
                 "validate_before_factorization": True,
                 "rows": value.get("sample_rows"),
+                "workspace_memory_bytes": int(value.get("workspace_memory_bytes") or 4_294_967_296),
+                "workspace_block_columns": int(value.get("workspace_block_columns") or 256),
+                "adaptive_workspace": value.get("adaptive_workspace"),
                 "snapshot_tile_columns": value.get("snapshot_tile_columns", tree_value.get("snapshot_tile_columns")),
                 "maximum_batch_workspace_bytes": value.get("maximum_batch_workspace_bytes", tree_value.get("maximum_batch_workspace_bytes")),
+                "maximum_batch_workspace_gib": value.get("maximum_batch_workspace_gib", tree_value.get("maximum_batch_workspace_gib")),
+                "maximum_batch_workspace_fraction": value.get("maximum_batch_workspace_fraction", tree_value.get("maximum_batch_workspace_fraction")),
                 "tile_scheduling_policy": value.get("tile_scheduling_policy", tree_value.get("tile_scheduling_policy", "parallelism_first")),
                 "reuse_worker_workspaces": bool(value.get("reuse_worker_workspaces", True)),
             },
@@ -167,8 +209,15 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
             "null_space": {"algorithm": {"projection": "projection", "qr": "qr", "svd": "svd"}.get(null, "projection"), "tolerance": float(value.get("tol_null", 1.0e-16)), "projection_solver": solver(value.get("near_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_null", 1.0e-16)), "absolute_floor": 0.0}},
             "near_extraction": {"solver": solver(value.get("near_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_ext_near", 1.0e-16)), "absolute_floor": 0.0}},
             "diagonal_extraction": {"solver": solver(value.get("diag_block_extraction_method", "LuLstSq")), "regularization": {"mode": "historical", "relative": float(value.get("tol_diag_ext", 1.0e-16)), "absolute_floor": 0.0}},
-            "near_pivot": {"method": pivot(value.get("near_pivot_method", value.get("lu_pivot_method", "LuHybrid"))), "shift": 0.0},
-            "diagonal_pivot": {"method": pivot(value.get("diag_pivot_method", value.get("diag_pivot_method", "LuHybrid"))), "shift": 0.0},
+            "near_pivot": {"method": pivot(value.get("near_pivot_method", value.get("lu_pivot_method", "LuHybrid"))), "shift": float(value.get("near_pivot_shift", value.get("lu_pivot_shift", 0.0)))},
+            "diagonal_pivot": {"method": pivot(value.get("diagonal_pivot_method", value.get("diag_pivot_method", "LuHybrid"))), "shift": float(value.get("diagonal_pivot_shift", value.get("diag_pivot_shift", 0.0)))},
+            # These are native configuration sections.  Keeping them as
+            # mappings lets callers use disk-backed/hybrid factors,
+            # asynchronous HDF5 I/O, and delta checkpoints without adding a
+            # second Python-only option vocabulary.
+            "io": dict(value.get("io", {})),
+            "checkpoint": checkpoint,
+            "factor_storage": dict(value.get("factor_storage", {})),
             # Python-only planner metadata; stripped before constructing the
             # low-level native session and retained in the run report.
             "planner_backend": str(value.get("planner_backend", "bempp")),
@@ -422,8 +471,13 @@ def _rank_report(report: Mapping[str, Any]) -> dict[str, Any] | None:
     rsrs = report.get("rsrs")
     if not isinstance(rsrs, Mapping):
         return None
-    cycles = rsrs.get("cycles", [])
-    levels = rsrs.get("levels", [])
+    statistics = rsrs.get("statistics", {})
+    if not isinstance(statistics, Mapping):
+        statistics = {}
+    # Native reports put these under ``statistics``; older bindings exposed
+    # them directly on the RSRS object.  Accept both layouts.
+    cycles = rsrs.get("cycles", statistics.get("cycles", []))
+    levels = rsrs.get("levels", statistics.get("levels", []))
     if not isinstance(cycles, list) or not isinstance(levels, list):
         return None
 
@@ -462,10 +516,16 @@ def _rank_report(report: Mapping[str, Any]) -> dict[str, Any] | None:
             continue
         level = int(raw.get("level", 0))
         boxes = boxes_by_level.get(level, [])
+        box_count = int(
+            raw.get(
+                "boxes",
+                raw.get("num_boxes", raw.get("box_count", len(boxes))),
+            )
+        )
         level_rows.append(
             {
                 "level": level,
-                "boxes": int(raw.get("boxes", len(boxes))),
+                "boxes": box_count,
                 "batches": int(raw.get("batches", 0)),
                 "active_dofs_before": int(raw.get("active_dofs_before", 0)),
                 "active_dofs_after": int(raw.get("active_dofs_after", 0)),
@@ -829,6 +889,26 @@ def _reuse_unpreconditioned_solution(
         )
     arrays["unpreconditioned"] = source_solution
     print(f"[gmres][unpreconditioned] reused solutions source={source}", flush=True)
+
+
+def _load_shared_unpreconditioned_solves(source: Path) -> list[dict[str, Any]] | None:
+    """Load timing/residual records for a shared unpreconditioned solve.
+
+    A bundle may reuse only the HDF5 solution vectors, while the break-even
+    calculation still needs the original per-RHS timings.  Prefer the focused
+    solves report and fall back to the combined report for older results.
+    """
+    candidates = (source.parent / "solves_report.json", source.parent / "rsrs_report.json")
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate.read_text())
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            continue
+        solves = dict(payload.get("gmres", {})).get("solves", {})
+        records = solves.get("unpreconditioned")
+        if isinstance(records, list) and records:
+            return [dict(record) for record in records if isinstance(record, Mapping)]
+    return None
 
 
 MAX_OPERATOR_COLUMNS = 30
@@ -1946,6 +2026,30 @@ def run_rsrs(
     gmres_configuration = dict(gmres_options or {})
     spectral_configuration = dict(spectral_options or {})
     historical_configuration = dict(historical_options or {})
+    native_rsrs_report = json.loads(factors.report_json)
+    # Keep the historical top-level aliases while exposing the richer native
+    # statistics.  Existing catalog/plotting consumers use ``active_samples``.
+    # Older native reports called this field ``active_samples`` while the
+    # modular report uses ``maximum_sample_rows_used``.  Some valid
+    # sketch-only runs omit the aggregate maximum (or report zero after all
+    # rows have been folded into the hierarchy), so retain the selected cache
+    # prefix as the conservative compatibility value rather than exposing a
+    # misleading zero to catalogue/plotting consumers.
+    native_active_samples = max(
+        int(native_rsrs_report.get("max_active_samples_used", 0)),
+        int(native_rsrs_report.get("maximum_sample_rows_used", 0)),
+    )
+    # Always publish the strongest available value.  This also repairs a
+    # present-but-zero field emitted by older/native compatibility layers.
+    native_rsrs_report["active_samples"] = max(
+        int(native_rsrs_report.get("active_samples", 0)),
+        native_active_samples,
+        loaded_sample_count,
+    )
+    native_rsrs_report.setdefault(
+        "available_samples",
+        native_rsrs_report.get("available_sample_rows", available_sample_count),
+    )
     report = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "updated_utc": datetime.now(timezone.utc).isoformat(),
@@ -1987,7 +2091,7 @@ def run_rsrs(
             "target_numba_threads": target_numba_threads,
             "sample_handoff": sample_handoff_mode,
         },
-        "rsrs": json.loads(factors.report_json),
+        "rsrs": native_rsrs_report,
         "timings_seconds": {
             # Retain the original aggregate field for report compatibility.
             "factorization": factorization_seconds,
@@ -1996,6 +2100,15 @@ def run_rsrs(
             "factorization_only": factorization_only_seconds,
         },
     }
+    # Keep a compact rank summary in the combined report as well as the
+    # dedicated ``rank_report.json`` file.  The native binding deliberately
+    # stores the detailed per-level data under ``statistics``; exposing this
+    # summary at ``rsrs.ranks`` preserves the historical report contract and
+    # lets catalog/plot consumers inspect rank information without opening a
+    # second file.
+    rank_report = _rank_report(report)
+    if rank_report is not None:
+        report["rsrs"]["ranks"] = rank_report["summary"]
     _print_rsrs_runtime_statistics(report)
 
     def persist_report() -> None:
@@ -2036,6 +2149,21 @@ def run_rsrs(
             Path(reuse_unpreconditioned), solution_arrays
         )
         gmres_result["reused_unpreconditioned_from"] = str(reuse_unpreconditioned)
+        shared_records = _load_shared_unpreconditioned_solves(
+            Path(reuse_unpreconditioned)
+        )
+        if shared_records:
+            gmres_result.setdefault("solves", {})["unpreconditioned"] = shared_records
+            gmres_result["shared_unpreconditioned"] = True
+            report["shared_unpreconditioned_gmres"] = {
+                "source": str(reuse_unpreconditioned),
+                "solves": {"unpreconditioned": shared_records},
+            }
+            print(
+                "[gmres][unpreconditioned] reused timing records "
+                f"rhs={len(shared_records)} source={Path(reuse_unpreconditioned).parent}",
+                flush=True,
+            )
     solution_datasets = _write_solutions_h5(
         output,
         solution_arrays,
@@ -2188,6 +2316,10 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     spectral_options = dict(diagnostics.pop("spectral", {}))
     historical_options = dict(diagnostics.pop("historical_errors", {}))
     timing_options = dict(diagnostics.pop("timing", {}))
+    # These are top-level diagnostic controls retained for compatibility with
+    # generated JSON cases and the command-line interface.
+    error_probes = int(diagnostics.pop("error_probes", 30))
+    error_seed = int(diagnostics.pop("error_seed", 1701))
     if diagnostics:
         raise ValueError(f"unknown diagnostics options: {sorted(diagnostics)}")
     gmres_mode = str(gmres_options.get("mode", "none"))
@@ -2346,8 +2478,8 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             cache_path,
             definition.get("rsrs", {}),
             output=output,
-            error_probes=int(diagnostics.pop("error_probes", 30)),
-            error_seed=int(diagnostics.pop("error_seed", 1701)),
+            error_probes=error_probes,
+            error_seed=error_seed,
             gmres_options=gmres_options,
             operator_spec=operator_spec,
             sampling_operator_spec=sampling_operator_spec,
