@@ -516,6 +516,7 @@ echo "[setup] Installing Python runtime dependencies"
   "numpy>=1.26,<3" \
   "scipy>=1.11,<2" \
   "threadpoolctl>=3.5,<4" \
+  "numpy-stl>=3.2,<5" \
   "pytest>=8,<9"
 
 # ---- h5py ----
