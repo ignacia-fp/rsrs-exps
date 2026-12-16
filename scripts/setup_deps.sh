@@ -518,10 +518,20 @@ echo "[setup] Installing Python runtime dependencies"
   "threadpoolctl>=3.5,<4" \
   "pytest>=8,<9"
 
-# ---- h5py (build from source against system HDF5) ----
+# ---- h5py ----
+# A normal Python run only needs the manylinux wheel.  Building h5py from
+# source is reserved for the optional Rust/HDF5 path, where it must link to
+# the same system HDF5 installation as hdf5-rust.  This distinction matters
+# on clusters such as Nimbus that provide no libhdf5.so at all.
+BUILD_H5PY_FROM_SOURCE="${BUILD_H5PY_FROM_SOURCE:-0}"
 if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.h5py_installed.ok" ]; then
-  echo "[setup] Installing h5py into venv from source"
-  "$UV_BIN" pip install --no-binary=h5py h5py
+  if [ "$BUILD_H5PY_FROM_SOURCE" = "1" ] || [ "$BUILD_RSRS_HDF5" = "1" ]; then
+    echo "[setup] Installing h5py from source against system HDF5"
+    "$UV_BIN" pip install --no-binary=h5py h5py
+  else
+    echo "[setup] Installing h5py from the binary wheel"
+    "$UV_BIN" pip install h5py
+  fi
   touch "$DEPS_DIR/.h5py_installed.ok"
 fi
 
