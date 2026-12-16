@@ -32,10 +32,14 @@ docker compose run --rm dev
 For a native environment, use:
 
 ```bash
-bash scripts/setup_local.sh
+bash scripts/install.sh
 source .venv/bin/activate
 source .rsrs-env.sh
 ```
+
+The installer supports Linux, macOS, and module-based clusters. On clusters,
+load the required compiler/Python/BLAS/HDF5 modules first and omit
+`--install-system-packages`; set `AUTO_FETCH_REPOS=0` for offline operation.
 
 On systems with multiple BLAS implementations, select the LP64 BLAS used to
 build RSRS before setup. The generated environment file preserves the same
@@ -144,6 +148,18 @@ python -m pytest tests -q
 
 The current implementation checklist is maintained in
 [Refactor requirements](docs/REFACTOR_REQUIREMENTS.md).
+
+### Supported plotting scripts
+
+The supported post-processing entry points are:
+
+- `plot_f16_rcs_combined_polar.py` and `replot_rcs_from_csv.py` for RCS;
+- `plot_f16_total_field_planes.py` and `render_f16_fields_paraview.py` for
+  field maps and VTU output;
+- `assemble_f16_paraview_fields.py` and `combine_f16_polar_rcs.py` for
+  assembling publication panels.
+
+GMRES residual plots are available through `rsrs-experiment plot-errors`.
 
 ### Sample-budget planner
 

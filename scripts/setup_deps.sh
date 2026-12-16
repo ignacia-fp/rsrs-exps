@@ -500,7 +500,8 @@ echo "[setup] Installing Python runtime dependencies"
 "$UV_BIN" pip install \
   "numpy>=1.26,<3" \
   "scipy>=1.11,<2" \
-  "threadpoolctl>=3.5,<4"
+  "threadpoolctl>=3.5,<4" \
+  "pytest>=8,<9"
 
 # ---- h5py (build from source against system HDF5) ----
 if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.h5py_installed.ok" ]; then
