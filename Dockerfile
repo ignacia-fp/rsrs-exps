@@ -49,6 +49,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 ENV PATH="/root/.cargo/bin:${PATH}"
 ENV WORKSPACE=/workspace
 ENV DEPS_DIR=/deps
+# Keep generated Python environments inside the container.  This prevents a
+# bind-mounted source tree (and especially a host virtualenv) from being
+# replaced by the container's Linux environment.
+ENV VENV_DIR=/tmp/rsrs-venv
 ENV LOCAL_EXAFMM_DIR=/workspace/external/exafmm-t
 ENV LOCAL_BEMPP_DIR=/workspace/external/bempp-cl
 ENV LOCAL_KIFMM_DIR=/workspace/external/kifmm-for-rsrs

@@ -340,7 +340,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--cache", type=Path, required=True)
     run.add_argument("--options", required=True, help="RSRS options JSON object or file")
     run.add_argument("--output", type=Path, required=True)
-    run.add_argument("--error-probes", type=int, default=4)
+    run.add_argument("--error-probes", type=int, default=30)
     run.add_argument("--error-seed", type=int, default=1701)
     run.add_argument("--points", type=Path)
     run.set_defaults(handler=_run)

@@ -167,7 +167,7 @@ DEFAULTS: dict[str, Any] = {
         "reuse_worker_workspaces": True,
     },
     "diagnostics": {
-        "error_probes": 4,
+        "error_probes": 30,
         "error_seed": 1701,
         "spectral": {
             "enabled": True,

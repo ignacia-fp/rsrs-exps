@@ -1220,8 +1220,6 @@ def _diagnostic_cost_estimate(
     rsrs_apply_seconds = timed("rsrs_apply", factors.matvec)
     rsrs_inverse_seconds = timed("rsrs_inverse_apply", factors.inverse_matvec)
 
-    historical = dict(historical_options or {})
-    application_samples = max(int(historical.get("application_samples", 10)), 1)
     spectral = dict(spectral_options or {})
     spectral_enabled = bool(spectral.get("enabled", True))
     spectral_method = str(spectral.get("method", "lanczos")).lower()
@@ -1230,20 +1228,18 @@ def _diagnostic_cost_estimate(
         max(int(spectral.get("block_size", 2)), 1), dimension, MAX_OPERATOR_COLUMNS
     )
 
-    # The non-spectral diagnostics use two forward probe applications,
-    # one forward and two transpose historical applications, plus one known
-    # solution application. Power iteration uses two forward and one adjoint
-    # application for each estimate and iteration. Lanczos/Arnoldi apply A*A
-    # once per Krylov step. Only three of the five estimates touch the target.
+    # The non-spectral diagnostics use two forward probe applications plus one
+    # known-solution application. Spectral diagnostics estimate the target,
+    # left/right factor errors, left/right inverse errors, and RSRS operator
+    # norms. This is an upper bound because estimators may converge early.
     target_forward_per_iteration = 6 if spectral_method == "power" else 3
     target_adjoint_per_iteration = 3
     forward_equivalent = (
         2 * max(int(probes), 1)
-        + application_samples
         + 1
-        + target_forward_per_iteration * iterations * block_size
+        + target_forward_per_iteration * iterations * block_size * 7
     )
-    adjoint_equivalent = 2 * application_samples + 3 * iterations * block_size
+    adjoint_equivalent = 3 * iterations * block_size * 7
     target_upper_seconds = (
         forward_equivalent * forward_seconds
         + adjoint_equivalent * adjoint_seconds
@@ -1347,64 +1343,15 @@ def _errors(
         emit_result(name, metrics[name])
     end_step("frobenius_probes", probe_started)
 
-    application_started = begin_step("historical_application_errors")
-    print(
-        "[errors] step=historical_application_errors meaning=legacy_error_stats_compatibility "
-        "metrics=app_err_left,app_err_right,app_inv_err_left,app_inv_err_right",
-        flush=True,
-    )
     historical = dict(historical_options or {})
-    app_samples = int(historical.pop("application_samples", 10))
-    adjoint_samples = int(historical.pop("adjoint_samples", 8))
     historical_seed = int(historical.pop("seed", seed + 2000))
+    historical.pop("application_samples", None)
+    historical.pop("adjoint_samples", None)
     if historical:
         raise ValueError(f"unknown historical-diagnostic options: {sorted(historical)}")
-    sample_width = max(app_samples, 1)
-    app_rng = np.random.default_rng(historical_seed)
-    app_test = app_rng.standard_normal((dimension, sample_width)).astype(dtype)
-    if np.issubdtype(dtype, np.complexfloating):
-        app_test += 1j * app_rng.standard_normal(app_test.shape)
-    target_forward = timed_operation(
-        "historical_target_forward", lambda: _apply(operator, app_test)
-    )
-    factor_forward = timed_operation(
-        "historical_rsrs_forward", lambda: factors.matmat(app_test)
-    )
-    metrics["app_err_left"] = emit_result(
-        "app_err_left", _column_max_relative(factor_forward, target_forward)
-    )
-    target_transpose = timed_operation(
-        "historical_target_transpose", lambda: _transpose_apply(operator, app_test)
-    )
-    factor_transpose = timed_operation(
-        "historical_rsrs_transpose",
-        lambda: factors.apply(app_test, transpose=True),
-    )
-    metrics["app_err_right"] = emit_result(
-        "app_err_right", _column_max_relative(factor_transpose, target_transpose)
-    )
-    inverse_left = timed_operation(
-        "historical_rsrs_inverse_on_target_forward",
-        lambda: factors.inverse_matmat(target_forward),
-    )
-    metrics["app_inv_err_left"] = emit_result(
-        "app_inv_err_left", _column_max_relative(inverse_left, app_test)
-    )
-    inverse_transpose = timed_operation(
-        "historical_rsrs_inverse_transpose",
-        lambda: factors.apply(app_test, transpose=True, inverse=True),
-    )
-    inverse_right = timed_operation(
-        "historical_target_transpose_on_rsrs_inverse_transpose",
-        lambda: _transpose_apply(operator, inverse_transpose),
-    )
-    metrics["app_inv_err_right"] = emit_result(
-        "app_inv_err_right", _column_max_relative(inverse_right, app_test)
-    )
-    end_step("historical_application_errors", application_started)
 
     adjoint_started = begin_step("adjoint_consistency")
-    adjoint_width = max(adjoint_samples, 1)
+    adjoint_width = 8
     adjoint_rng = np.random.default_rng(historical_seed + 1)
     adjoint_test = adjoint_rng.standard_normal((dimension, 2 * adjoint_width)).astype(dtype)
     if np.issubdtype(dtype, np.complexfloating):
@@ -1468,8 +1415,13 @@ def _errors(
         approximate_inverse = factors.inverse_matmat(identity)
         exact_solution = np.linalg.solve(dense, rhs)
         norm_a = float(np.linalg.norm(dense, ord=2))
-        norm_error = float(np.linalg.norm(approximate_dense - dense, ord=2))
-        inverse_residual = float(
+        factor_error = approximate_dense - dense
+        norm_error_left = float(np.linalg.norm(factor_error, ord=2))
+        norm_error_right = float(np.linalg.norm(factor_error.conj().T, ord=2))
+        inverse_error_left = float(
+            np.linalg.norm(approximate_inverse @ dense - identity, ord=2)
+        )
+        inverse_error_right = float(
             np.linalg.norm(dense @ approximate_inverse - identity, ord=2)
         )
         norm_factor = float(np.linalg.norm(approximate_dense, ord=2))
@@ -1478,13 +1430,14 @@ def _errors(
             {
                 "condition_number_2": float(np.linalg.cond(dense)),
                 "norm_a_2": norm_a,
-                "norm_factor_error_2": norm_error,
-                "norm_apply_2": norm_error,
-                "factor_relative_2": norm_error / max(norm_a, np.finfo(float).tiny),
+                "norm_factor_error_left_2": norm_error_left,
+                "norm_factor_error_right_2": norm_error_right,
+                "factor_relative_left_2": norm_error_left / max(norm_a, np.finfo(float).tiny),
+                "factor_relative_right_2": norm_error_right / max(norm_a, np.finfo(float).tiny),
                 "factor_relative_fro": _relerr(approximate_dense, dense, "fro"),
                 "solve_relative_fro": _relerr(approximate_solution, exact_solution, "fro"),
-                "inverse_residual_2": inverse_residual,
-                "err_solve_2": inverse_residual,
+                "inverse_error_left_2": inverse_error_left,
+                "inverse_error_right_2": inverse_error_right,
                 "norm_rsrs_2": norm_factor,
                 "norm_rsrs_inverse_2": norm_inverse,
                 "condition_rsrs_estimate_2": norm_factor * norm_inverse,
@@ -1494,11 +1447,14 @@ def _errors(
         for name in (
             "condition_number_2",
             "norm_a_2",
-            "norm_factor_error_2",
-            "factor_relative_2",
+            "norm_factor_error_left_2",
+            "norm_factor_error_right_2",
+            "factor_relative_left_2",
+            "factor_relative_right_2",
             "factor_relative_fro",
             "solve_relative_fro",
-            "inverse_residual_2",
+            "inverse_error_left_2",
+            "inverse_error_right_2",
             "norm_rsrs_2",
             "norm_rsrs_inverse_2",
             "condition_rsrs_estimate_2",
@@ -1594,26 +1550,42 @@ def _errors(
             inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
             operator_apply = lambda x: _apply(operator, x)
             operator_adjoint = lambda x: _adjoint_apply(operator, x)
-            difference_apply = lambda x: factor_apply(x) - operator_apply(x)
-            difference_adjoint = lambda x: factor_adjoint(x) - operator_adjoint(x)
-            residual_apply = lambda x: operator_apply(inverse_apply(x)) - x
-            residual_adjoint = lambda x: inverse_adjoint(operator_adjoint(x)) - x
+            # Left/right diagnostics use the forward and conjugate-transpose
+            # paths explicitly.  This replaces the old max-over-probes
+            # application diagnostics with reproducible 2-norm estimates.
+            factor_error_left = lambda x: factor_apply(x) - operator_apply(x)
+            factor_error_left_adjoint = lambda x: factor_adjoint(x) - operator_adjoint(x)
+            factor_error_right = lambda x: factor_adjoint(x) - operator_adjoint(x)
+            factor_error_right_adjoint = lambda x: factor_apply(x) - operator_apply(x)
+            inverse_error_left = lambda x: inverse_apply(operator_apply(x)) - x
+            inverse_error_left_adjoint = lambda x: operator_adjoint(inverse_adjoint(x)) - x
+            inverse_error_right = lambda x: operator_apply(inverse_apply(x)) - x
+            inverse_error_right_adjoint = lambda x: inverse_adjoint(operator_adjoint(x)) - x
 
             norm_a = estimate("target_operator", operator_apply, operator_adjoint, 1)
-            norm_error = estimate("factor_error", difference_apply, difference_adjoint, 2)
-            inverse_residual = estimate(
-                "inverse_residual", residual_apply, residual_adjoint, 3
+            factor_error_left_norm = estimate(
+                "factor_error_left", factor_error_left, factor_error_left_adjoint, 2
             )
-            norm_factor = estimate("rsrs_operator", factor_apply, factor_adjoint, 4)
-            norm_inverse = estimate("rsrs_inverse", inverse_apply, inverse_adjoint, 5)
+            factor_error_right_norm = estimate(
+                "factor_error_right", factor_error_right, factor_error_right_adjoint, 3
+            )
+            inverse_error_left_norm = estimate(
+                "inverse_error_left", inverse_error_left, inverse_error_left_adjoint, 4
+            )
+            inverse_error_right_norm = estimate(
+                "inverse_error_right", inverse_error_right, inverse_error_right_adjoint, 5
+            )
+            norm_factor = estimate("rsrs_operator", factor_apply, factor_adjoint, 6)
+            norm_inverse = estimate("rsrs_inverse", inverse_apply, inverse_adjoint, 7)
             metrics.update(
                 {
                     "norm_a_2": norm_a,
-                    "norm_factor_error_2": norm_error,
-                    "norm_apply_2": norm_error,
-                    "factor_relative_2": norm_error / max(norm_a, np.finfo(float).tiny),
-                    "inverse_residual_2": inverse_residual,
-                    "err_solve_2": inverse_residual,
+                    "norm_factor_error_left_2": factor_error_left_norm,
+                    "norm_factor_error_right_2": factor_error_right_norm,
+                    "factor_relative_left_2": factor_error_left_norm / max(norm_a, np.finfo(float).tiny),
+                    "factor_relative_right_2": factor_error_right_norm / max(norm_a, np.finfo(float).tiny),
+                    "inverse_error_left_2": inverse_error_left_norm,
+                    "inverse_error_right_2": inverse_error_right_norm,
                     "norm_rsrs_2": norm_factor,
                     "norm_rsrs_inverse_2": norm_inverse,
                     "condition_rsrs_estimate_2": norm_factor * norm_inverse,
@@ -1622,9 +1594,12 @@ def _errors(
             )
             for name in (
                 "norm_a_2",
-                "norm_factor_error_2",
-                "factor_relative_2",
-                "inverse_residual_2",
+                "norm_factor_error_left_2",
+                "norm_factor_error_right_2",
+                "factor_relative_left_2",
+                "factor_relative_right_2",
+                "inverse_error_left_2",
+                "inverse_error_right_2",
                 "norm_rsrs_2",
                 "norm_rsrs_inverse_2",
                 "condition_rsrs_estimate_2",
@@ -1642,7 +1617,7 @@ def run_rsrs(
     options: Mapping[str, Any] | Any,
     *,
     output: Path,
-    error_probes: int = 4,
+    error_probes: int = 30,
     error_seed: int = 1701,
     points: np.ndarray | Path | None = None,
     gmres_options: Mapping[str, Any] | None = None,
@@ -2371,7 +2346,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             cache_path,
             definition.get("rsrs", {}),
             output=output,
-            error_probes=int(diagnostics.pop("error_probes", 4)),
+            error_probes=int(diagnostics.pop("error_probes", 30)),
             error_seed=int(diagnostics.pop("error_seed", 1701)),
             gmres_options=gmres_options,
             operator_spec=operator_spec,

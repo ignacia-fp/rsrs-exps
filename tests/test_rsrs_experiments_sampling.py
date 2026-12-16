@@ -180,10 +180,10 @@ def test_historical_complex_diagnostics_cover_adjoint_and_inverse_routes():
 
     errors, report = _errors(Operator(), Factors(), seed=9, probes=4)
     for name in (
-        "app_err_left",
-        "app_err_right",
-        "app_inv_err_left",
-        "app_inv_err_right",
+        "factor_relative_left_2",
+        "factor_relative_right_2",
+        "inverse_error_left_2",
+        "inverse_error_right_2",
         "adjoint_consistency_error",
         "adjoint_consistency_error_inv",
         "solve_error_rhs",
@@ -480,13 +480,14 @@ def test_sample_cache_runs_rsrs_and_extracts_errors(tmp_path):
         },
     )
     assert result.report["status"] == "complete"
-    assert result.report["errors"]["factor_relative_2"] < 1e-2
+    assert result.report["errors"]["factor_relative_left_2"] < 1e-2
+    assert result.report["errors"]["factor_relative_right_2"] < 1e-2
     assert result.report["errors"]["inverse_residual_relative_fro"] < 1e-2
     for name in (
-        "app_err_left",
-        "app_err_right",
-        "app_inv_err_left",
-        "app_inv_err_right",
+        "factor_relative_left_2",
+        "factor_relative_right_2",
+        "inverse_error_left_2",
+        "inverse_error_right_2",
         "adjoint_consistency_error",
         "adjoint_consistency_error_inv",
         "self_adjoint_apply_error",

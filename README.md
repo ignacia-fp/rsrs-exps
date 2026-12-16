@@ -52,7 +52,7 @@ new cases do not import it.
 
 On a cluster, `scripts/setup_local.sh` can bootstrap a fresh checkout. By
 default it initializes the external submodules and clones RSRS at the
-`modular-rsrs` branch and so-kernels at `main` into the ignored `.deps/src/`
+the pinned modular-RSRS revision (`51fb858`) and so-kernels at `main` into the ignored `.deps/src/`
 directory when sibling checkouts are not present:
 
 ```bash

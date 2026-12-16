@@ -6,6 +6,7 @@ services:
     environment:
       WORKSPACE: /work/rsrs-exps
       DEPS_DIR: /deps
+      VENV_DIR: /tmp/rsrs-venv
       LOCAL_EXAFMM_DIR: /work/rsrs-exps/external/exafmm-t
       LOCAL_BEMPP_DIR: /work/rsrs-exps/external/bempp-cl
       LOCAL_KIFMM_DIR: /work/rsrs-exps/external/kifmm-for-rsrs
