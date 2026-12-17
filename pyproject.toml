@@ -12,7 +12,7 @@ dependencies = [
     "scipy>=1.11,<2",
     "h5py>=3.10,<4",
     "threadpoolctl>=3.5,<4",
-    "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@87d6badc8d885c74289453f93e668a3565e56634#subdirectory=bindings/python",
+    "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@14d26277ddc63821bff1ef163bdf1738782c67e1#subdirectory=bindings/python",
     "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@python-packaging",
 ]
 

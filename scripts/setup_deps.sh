@@ -17,7 +17,7 @@ RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
 # Pin the Python extension to the exact modular-RSRS commit used by the
 # current local checkout.  Users can override this explicitly when testing a
 # different revision.
-RSRS_REPO_REF="${RSRS_REPO_REF:-87d6badc8d885c74289453f93e668a3565e56634}"
+RSRS_REPO_REF="${RSRS_REPO_REF:-14d26277ddc63821bff1ef163bdf1738782c67e1}"
 SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
 SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
