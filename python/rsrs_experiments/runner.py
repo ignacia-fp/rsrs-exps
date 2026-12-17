@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any, Mapping
@@ -18,10 +19,10 @@ import numpy as np
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigs, eigsh, gmres
 from threadpoolctl import threadpool_limits
 
-from .cache import SampleCache
+from .cache import SampleCache, export_hdf5_cache
 from .catalog import default_catalog_path, update_catalog
 from .sampling import ParallelSamplingConfig, sample_operator
-from .timing import write_timing_outputs
+from .timing import build_timing_report
 
 
 @contextmanager
@@ -38,6 +39,95 @@ def _native_runtime_logging(enabled: bool):
             os.environ.pop(key, None)
         else:
             os.environ[key] = previous
+
+
+@contextmanager
+def _native_checkpointing(path: str | os.PathLike[str] | None, case: str | None):
+    """Pass optional level-boundary checkpoint settings to native RSRS."""
+
+    # The public Python option is a directory.  Native RSRS receives the
+    # manifest file itself; keeping this translation here lets the runner
+    # place the factor snapshot and per-level files alongside it.
+    native_path = None
+    if path is not None:
+        candidate = Path(path).expanduser()
+        native_path = candidate if candidate.suffix == ".json" else candidate / "checkpoint.json"
+
+    keys = {
+        "RSRS_CHECKPOINT_PATH": None if native_path is None else str(native_path),
+        "RSRS_CHECKPOINT_CASE": case,
+        # Memory points are only sampled when checkpointing is requested.
+        "RSRS_PROFILE_MEMORY": "1" if path is not None else None,
+    }
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        for key, value in keys.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _checkpoint_artifacts(path: str | os.PathLike[str] | None) -> dict[str, Any]:
+    """Read the latest native checkpoint and its per-level factor files."""
+
+    if path is None:
+        return {}
+    checkpoint_path = Path(path).expanduser()
+    if not checkpoint_path.exists():
+        return {}
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text())
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"checkpoint_path": str(checkpoint_path), "readable": False}
+    prefix = checkpoint_path.with_suffix("").name
+    level_snapshots = sorted(
+        str(candidate)
+        for candidate in checkpoint_path.parent.glob(f"{prefix}.level*.factor.json")
+    )
+    return {
+        "checkpoint_directory": str(checkpoint_path.parent),
+        "checkpoint_path": str(checkpoint_path),
+        "readable": True,
+        "completed_level": checkpoint.get("completed_level"),
+        "next_level": checkpoint.get("next_level"),
+        "factor_snapshot": checkpoint.get("factor_snapshot"),
+        "workspace_generation": checkpoint.get("workspace_generation"),
+        "level_factor_snapshots": level_snapshots,
+    }
+
+
+def _parse_sample_request(message: str, *, available: int, selected: int) -> dict[str, Any]:
+    """Normalize native insufficient-sample messages for resumable runs."""
+
+    request: dict[str, Any] = {
+        "message": message,
+        "available": int(available),
+        "selected": int(selected),
+    }
+    patterns = (
+        (r"need\s+(\d+)\s+additional\s+Y\s+rows.*?(\d+)\s+additional\s+Z\s+rows", "additional_y", "additional_z"),
+        (r"needs\s+(\d+)\s+rows.*?has\s+(\d+)", "requested", "available_native"),
+        (r"requires\s+(\d+)\s+sample\s+rows.*?has\s+(\d+)", "requested", "available_native"),
+    )
+    for pattern, first, second in patterns:
+        match = re.search(pattern, message, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            request[first] = int(match.group(1))
+            request[second] = int(match.group(2))
+            if first == "requested":
+                request["additional_rows"] = max(0, request["requested"] - selected)
+            else:
+                request["additional_rows"] = max(request["additional_y"], request["additional_z"])
+            break
+    return request
 
 
 @dataclass(frozen=True)
@@ -1716,6 +1806,8 @@ def run_rsrs(
     assembly_accounting: Mapping[str, Any] | None = None,
     sampling_report: Mapping[str, Any] | None = None,
     timing_options: Mapping[str, Any] | None = None,
+    sample_use: str = "full_cache",
+    sampling_policy: str = "fixed_then_extend",
 ) -> RsrsRunResult:
     from bempp_rsrs import (
         RsrsSessionC32,
@@ -1778,6 +1870,31 @@ def run_rsrs(
             if key not in {"planner_backend", "backend"}
         }
     session = session_type(points, json.dumps(native_session_options))
+    level_sample_rows = None
+    if sample_use == "level_budget" or sampling_policy == "planner_budget":
+        rank_config = dict(
+            native_options.get("rank", native_options.get("rank_selection", {}))
+        )
+        minimum_rank = int(
+            rank_config.get("minimum_rank", rank_config.get("min_rank", 1))
+        )
+        if minimum_rank < 1:
+            raise ValueError("minimum rank for level budgeting must be positive")
+        if not hasattr(session, "level_sample_rows"):
+            raise RuntimeError(
+                "the installed RSRS extension lacks the native per-level sample API"
+            )
+        level_sample_rows = [
+            int(value) for value in session.level_sample_rows(minimum_rank)
+        ]
+        if not level_sample_rows or any(value < 1 for value in level_sample_rows):
+            raise RuntimeError("native per-level sample planning returned no positive budgets")
+        print(
+            "[experiment] per-level sample budgeting "
+            f"minimum_rank={minimum_rank} budgets={level_sample_rows} "
+            f"required_prefix={max(level_sample_rows)}",
+            flush=True,
+        )
     operator = operator or provided_sampling_operator or create_operator(target_operator_spec)
     expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
     if tuple(operator.shape) != expected_shape:
@@ -1805,6 +1922,20 @@ def run_rsrs(
                 f"{available_sample_count}"
             )
     loaded_sample_count = min(available_sample_count, sample_limit or available_sample_count)
+    if level_sample_rows is not None:
+        required_level_prefix = max(level_sample_rows)
+        if sample_limit is not None and required_level_prefix > sample_limit:
+            raise RuntimeError(
+                "RSRS per-level budget requires "
+                f"{required_level_prefix} rows but sampling.load_count={sample_limit}"
+            )
+        if required_level_prefix > available_sample_count:
+            raise RuntimeError(
+                "RSRS per-level budget requires "
+                f"{required_level_prefix} sample rows but the cache has "
+                f"{available_sample_count} committed rows"
+            )
+        loaded_sample_count = required_level_prefix
     planner_backend = str(native_options.get("planner_backend", "bempp")).lower()
     if planner_backend in {"tetraleaf", "tetra", "tetraleaf_octree"}:
         from bempp_rsrs import sample_plan
@@ -1812,7 +1943,11 @@ def run_rsrs(
         required_sample_count = int(preflight_plan["required_rows"])
     else:
         required_sample_count = int(session.required_sample_rows)
-    rank_mode = str(dict(native_options.get("rank", {})).get("type", "tolerance")).lower()
+    rank_mode = str(
+        dict(native_options.get("rank", native_options.get("rank_selection", {}))).get(
+            "type", "tolerance"
+        )
+    ).lower()
     if rank_mode == "fixed":
         preflight = "sufficient" if loaded_sample_count >= required_sample_count else "insufficient"
         print(
@@ -1833,8 +1968,27 @@ def run_rsrs(
     )
     execution = dict(execution_options or {})
     sample_handoff_mode = str(execution.pop("sample_handoff", "auto")).lower()
-    if sample_handoff_mode not in {"auto", "arrays", "sketches"}:
-        raise ValueError("execution.sample_handoff must be auto, arrays, or sketches")
+    if sample_handoff_mode not in {"auto", "arrays", "sketches", "hdf5"}:
+        raise ValueError("execution.sample_handoff must be auto, arrays, sketches, or hdf5")
+    hdf5_path = cache.hdf5_path
+    if sample_handoff_mode == "auto" and hdf5_path is not None:
+        sample_handoff_mode = "hdf5"
+    if sample_handoff_mode == "hdf5" and hdf5_path is None:
+        raise ValueError("execution.sample_handoff=hdf5 requires cache/samples.h5")
+    if sample_handoff_mode == "hdf5" and not hasattr(session, "factorize_hdf5"):
+        raise RuntimeError(
+            "the installed RSRS extension lacks HDF5 support; rebuild it with "
+            "the hdf5-store feature or use execution.sample_handoff=sketches"
+        )
+    if (
+        sample_handoff_mode == "hdf5"
+        and loaded_sample_count != available_sample_count
+        and level_sample_rows is None
+    ):
+        raise ValueError(
+            "HDF5 handoff currently uses the complete committed cache; "
+            "create a truncated cache instead of sampling.load_count"
+        )
     sketch_inputs = None
     if sample_handoff_mode in {"auto", "sketches"}:
         try:
@@ -1845,6 +1999,12 @@ def run_rsrs(
     if sketch_inputs is not None:
         sample_handoff_mode = "sketches"
         print("[experiment] using sketch-only native handoff; test rows regenerate in Rust", flush=True)
+    elif sample_handoff_mode == "hdf5":
+        print(
+            f"[experiment] using compact HDF5 handoff cache={hdf5_path}; "
+            "native working samples will be compacted by level",
+            flush=True,
+        )
     else:
         sample_handoff_mode = "arrays"
         samples = cache.sample_bundle(max_rows=loaded_sample_count)
@@ -1884,6 +2044,24 @@ def run_rsrs(
     rsrs_apply_openmp_threads = int(
         execution.pop("rsrs_apply_openmp_threads", 1)
     )
+    hdf5_working_directory = execution.pop("working_directory", None)
+    hdf5_memory_budget_bytes = execution.pop("workspace_memory_bytes", None)
+    hdf5_block_columns = execution.pop("workspace_block_columns", None)
+    checkpoint_directory = execution.pop("checkpoint_directory", None)
+    checkpoint_case = execution.pop("checkpoint_case", case_fingerprint or "unidentified")
+    checkpoint_resume = bool(execution.pop("checkpoint_resume", True))
+    checkpoint_frequency = str(execution.pop("checkpoint_frequency", "level")).lower()
+    checkpoint_retention = execution.pop("checkpoint_retention", None)
+    if checkpoint_retention is not None:
+        checkpoint_retention = int(checkpoint_retention)
+        if checkpoint_retention <= 0:
+            raise ValueError("checkpoint_retention must be positive or null")
+    if checkpoint_frequency not in {"level"}:
+        raise ValueError("checkpoint_frequency currently supports only 'level'")
+    if checkpoint_directory is not None and hdf5_working_directory is None:
+        hdf5_working_directory = str(
+            Path(checkpoint_directory).expanduser() / "workspace"
+        )
     environment_options = dict(environment_options or {})
     target_openmp_value = execution.pop(
         "target_openmp_threads", environment_options.get("OMP_NUM_THREADS")
@@ -1923,26 +2101,110 @@ def run_rsrs(
     sample_handoff_seconds = None
     sample_cleanup_seconds = None
     factorization_only_seconds = None
+    factor_snapshot_path = None
+    factor_snapshot_restored = False
     runtime_logging = bool(dict(timing_options or {}).get("runtime_logging", True))
     try:
         # RSRS owns its Rayon pool through ``factorization_threads``. Limit
         # BLAS/OpenMP libraries only for this section, then restore their
         # process settings before target-operator errors and GMRES begin.
         with _native_runtime_logging(runtime_logging):
-            with threadpool_limits(
-                limits=factorization_blas_threads, user_api="blas"
-            ):
+            with _native_checkpointing(checkpoint_directory, checkpoint_case):
                 with threadpool_limits(
+                    limits=factorization_blas_threads, user_api="blas"
+                ), threadpool_limits(
                     limits=factorization_openmp_threads, user_api="openmp"
                 ):
                     handoff_started = time.perf_counter()
-                    if sample_handoff_mode == "sketches":
+                    if checkpoint_directory is not None:
+                        factor_snapshot_path = (
+                            Path(checkpoint_directory).expanduser() / "factor_snapshot.json"
+                        )
+                    factor_snapshot_meta_path = (
+                        None
+                        if factor_snapshot_path is None
+                        else factor_snapshot_path.with_suffix(".meta.json")
+                    )
+                    snapshot_is_compatible = True
+                    if (
+                        checkpoint_resume
+                        and factor_snapshot_path is not None
+                        and factor_snapshot_path.exists()
+                        and factor_snapshot_meta_path is not None
+                        and factor_snapshot_meta_path.exists()
+                    ):
+                        try:
+                            metadata = json.loads(
+                                factor_snapshot_meta_path.read_text()
+                            )
+                            snapshot_is_compatible = (
+                                metadata.get("case_fingerprint") == case_fingerprint
+                                and int(metadata.get("dimension", -1))
+                                == int(session.dimension)
+                            )
+                        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                            snapshot_is_compatible = False
+                    if (
+                        checkpoint_resume
+                        and factor_snapshot_path is not None
+                        and factor_snapshot_path.exists()
+                        and snapshot_is_compatible
+                        and hasattr(session, "load_factor_snapshot")
+                    ):
+                        print(
+                            "[experiment] restoring completed RSRS factor snapshot "
+                            f"path={factor_snapshot_path}",
+                            flush=True,
+                        )
+                        factors = session.load_factor_snapshot(factor_snapshot_path)
+                        factor_snapshot_restored = True
+                    elif sample_handoff_mode == "sketches":
                         factors = session.factorize_sketches(
                             sketch_inputs["y_sketch"],
                             sketch_inputs["y_seed"],
                             sketch_inputs["z_sketch"],
                             sketch_inputs["z_seed"] if sketch_inputs["z_sketch"] is not None else None,
                             sketch_inputs["z_adjoint"],
+                        )
+                    elif sample_handoff_mode == "hdf5":
+                        resume_current_path = None
+                        resume_factor_snapshot = None
+                        resume_next_level = None
+                        if checkpoint_resume and checkpoint_directory is not None:
+                            checkpoint_path = Path(checkpoint_directory).expanduser() / "checkpoint.json"
+                            if checkpoint_path.exists():
+                                try:
+                                    checkpoint = json.loads(checkpoint_path.read_text())
+                                    generation = checkpoint.get("workspace_generation")
+                                    completed_level = checkpoint.get("completed_level")
+                                    if generation is not None and completed_level is not None:
+                                        candidate = (
+                                            Path(hdf5_working_directory)
+                                            / f"checkpoint_level_{int(completed_level)}_generation_{int(generation)}.h5"
+                                        )
+                                        factor_candidate = checkpoint.get("factor_snapshot")
+                                        if candidate.exists() and factor_candidate and Path(factor_candidate).exists():
+                                            resume_current_path = str(candidate)
+                                            resume_factor_snapshot = str(factor_candidate)
+                                            resume_next_level = int(checkpoint.get("next_level", 0))
+                                            print(
+                                                "[experiment] resuming native RSRS from checkpoint "
+                                                f"level={resume_next_level} workspace={candidate}",
+                                                flush=True,
+                                            )
+                                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                                    pass
+                        factors = session.factorize_hdf5(
+                            str(hdf5_path),
+                            quick_validate=True,
+                            working_directory=hdf5_working_directory,
+                            memory_budget_bytes=hdf5_memory_budget_bytes,
+                            block_columns=hdf5_block_columns,
+                            resume_current_path=resume_current_path,
+                            resume_factor_snapshot=resume_factor_snapshot,
+                            resume_next_level=resume_next_level,
+                            level_sample_rows=level_sample_rows,
+                            checkpoint_retention=checkpoint_retention,
                         )
                     else:
                         factors = session.factorize_bundle(
@@ -1952,6 +2214,34 @@ def run_rsrs(
                                 samples.z_test,
                                 samples.z_sketch,
                             )
+                        )
+                    if (
+                        not (
+                            checkpoint_resume
+                            and factor_snapshot_path is not None
+                            and factor_snapshot_path.exists()
+                        )
+                        and factor_snapshot_path is not None
+                        and hasattr(factors, "save_snapshot")
+                    ):
+                        factor_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+                        factors.save_snapshot(factor_snapshot_path)
+                        if factor_snapshot_meta_path is not None:
+                            factor_snapshot_meta_path.write_text(
+                                json.dumps(
+                                    {
+                                        "case_fingerprint": case_fingerprint,
+                                        "dimension": int(session.dimension),
+                                        "created_utc": datetime.now(timezone.utc).isoformat(),
+                                    },
+                                    indent=2,
+                                )
+                                + "\n"
+                            )
+                        print(
+                            "[experiment] saved RSRS factor snapshot "
+                            f"path={factor_snapshot_path}",
+                            flush=True,
                         )
                     factorization_only_seconds = time.perf_counter() - handoff_started
                     sample_handoff_seconds = factorization_only_seconds
@@ -1971,7 +2261,9 @@ def run_rsrs(
     except RuntimeError as error:
         if "sample" not in str(error).lower():
             raise
-        request = {"message": str(error), "available": available_sample_count, "selected": loaded_sample_count}
+        request = _parse_sample_request(
+            str(error), available=available_sample_count, selected=loaded_sample_count
+        )
         print(
             "[experiment] RSRS stopped: insufficient samples "
             f"request={request}",
@@ -2027,6 +2319,15 @@ def run_rsrs(
     spectral_configuration = dict(spectral_options or {})
     historical_configuration = dict(historical_options or {})
     native_rsrs_report = json.loads(factors.report_json)
+    checkpoint_artifacts = _checkpoint_artifacts(
+        None
+        if checkpoint_directory is None
+        else (
+            Path(checkpoint_directory).expanduser()
+            if Path(checkpoint_directory).expanduser().suffix == ".json"
+            else Path(checkpoint_directory).expanduser() / "checkpoint.json"
+        )
+    )
     # Keep the historical top-level aliases while exposing the richer native
     # statistics.  Existing catalog/plotting consumers use ``active_samples``.
     # Older native reports called this field ``active_samples`` while the
@@ -2068,6 +2369,9 @@ def run_rsrs(
         "dtype": str(dtype),
         "sample_count": loaded_sample_count,
         "available_sample_count": available_sample_count,
+        "sample_use": sample_use,
+        "sampling_policy": sampling_policy,
+        "level_sample_rows": level_sample_rows,
         "configuration": native_options,
         "diagnostics_configuration": {
             "error_probes": error_probes,
@@ -2090,6 +2394,11 @@ def run_rsrs(
             "target_openmp_threads": target_openmp_threads,
             "target_numba_threads": target_numba_threads,
             "sample_handoff": sample_handoff_mode,
+            "factor_snapshot": None
+            if factor_snapshot_path is None
+            else str(factor_snapshot_path),
+            "factor_snapshot_restored": factor_snapshot_restored,
+            "checkpoint_artifacts": checkpoint_artifacts,
         },
         "rsrs": native_rsrs_report,
         "timings_seconds": {
@@ -2251,15 +2560,13 @@ def run_rsrs(
         }
     )
     report["timings_seconds"]["error_computation"] = error_seconds
-    timing_configuration = dict(
-        report.get("diagnostics_configuration", {}).get("timing", {})
-    )
-    timing_report = write_timing_outputs(
-        output,
+    # Runs produce machine-readable timing data only. Plot generation is an
+    # explicit post-processing action (`plot-timings`) so large bundles do not
+    # spend time rendering figures or unexpectedly create plot files.
+    timing_report = build_timing_report(
         report,
         sampling_report=sampling_report,
         assembly=assembly_accounting,
-        include_gmres_pie=bool(timing_configuration.get("include_gmres_pie", False)),
     )
     report["timing_report"] = timing_report
     persist_report()
@@ -2389,6 +2696,10 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     sampling_test_distribution = str(sampling.pop("test_distribution", "auto"))
     sampling_sparse_inverse_density = int(sampling.pop("sparse_inverse_density", 8))
     sampling_generator_version = int(sampling.pop("generator_version", 2))
+    max_samples_value = sampling.pop("max_samples", None)
+    max_samples = None if max_samples_value is None else int(max_samples_value)
+    if max_samples is not None and max_samples < 1:
+        raise ValueError("sampling.max_samples must be positive")
     sampling_symmetry = str(sampling.pop("symmetry", "auto"))
     sampling_validation = str(sampling.pop("validation", "none"))
     sampling_validation_workers = sampling.pop("validation_workers", None)
@@ -2399,6 +2710,11 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
         sampling.pop("validation_tolerance", 5.0e-4)
     )
     store_test_matrices = bool(sampling.pop("store_test_matrices", False))
+    sampling_storage = str(sampling.pop("storage", "auto")).lower()
+    if sampling_storage == "auto":
+        sampling_storage = "hdf5" if not save_samples else "npy"
+    if sampling_storage not in {"npy", "hdf5"}:
+        raise ValueError("sampling.storage must be 'npy' or 'hdf5'")
     sampling_workspace = sampling.pop("workspace", None)
     load_count_value = sampling.pop("load_count", None)
     sample_limit = None if load_count_value is None else int(load_count_value)
@@ -2417,7 +2733,11 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
         raise ValueError("sample_cache is required when no ephemeral samples are generated")
     try:
         if target > 0:
-            sample_operator(
+            if max_samples is not None and target > max_samples:
+                raise ValueError(
+                    f"sampling.target={target} exceeds sampling.max_samples={max_samples}"
+                )
+            sampled = sample_operator(
                 ParallelSamplingConfig(
                     operator=sampling_operator_spec,
                     sample_count=target,
@@ -2440,6 +2760,26 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                     environment=environment,
                 )
             )
+            if sampling_storage == "hdf5" and sampled is not None:
+                hdf5_path = export_hdf5_cache(sampled.cache)
+                print(
+                    f"[sampling] canonical sketch-only HDF5 cache={hdf5_path} "
+                    "(tests regenerated from seeds by Rust)",
+                    flush=True,
+                )
+        # Orchestration policies are consumed by the runner, not the sampler.
+        auto_extend = bool(sampling.pop("auto_extend", False))
+        extension_limit = int(sampling.pop("max_extensions", 4))
+        sampling_policy = str(sampling.pop("policy", "fixed_then_extend")).lower()
+        sample_use = str(sampling.pop("sample_use", "full_cache")).lower()
+        if sampling_policy not in {"fixed_then_extend", "all_upfront", "planner_budget"}:
+            raise ValueError(f"unknown sampling.policy: {sampling_policy}")
+        if sample_use not in {"full_cache", "level_budget"}:
+            raise ValueError(f"unknown sampling.sample_use: {sample_use}")
+        if sampling_policy == "planner_budget":
+            sample_use = "level_budget"
+        if max_samples is not None and sample_limit is None:
+            sample_limit = max_samples
         if sampling:
             raise ValueError(f"unknown sampling options: {sorted(sampling)}")
         target_operator, target_assembly_seconds, target_constructed = operator_cache.get_timed(
@@ -2474,29 +2814,92 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 "constructed": sampling_constructed,
             },
         }
-        return run_rsrs(
-            cache_path,
-            definition.get("rsrs", {}),
-            output=output,
-            error_probes=error_probes,
-            error_seed=error_seed,
-            gmres_options=gmres_options,
-            operator_spec=operator_spec,
-            sampling_operator_spec=sampling_operator_spec,
-            spectral_options=spectral_options,
-            historical_options=historical_options,
-            execution_options=definition.get("execution", {}),
-            environment_options=environment,
-            case_definition=definition,
-            case_fingerprint=case_fingerprint,
-            catalog_path=catalog_path,
-            sample_limit=sample_limit,
-            operator=target_operator,
-            sampling_operator=sampling_operator,
-            assembly_accounting=assembly_accounting,
-            sampling_report=sampling_report,
-            timing_options=timing_options,
-        )
+        # Tolerance-selected ranks may discover that the initial cache is too
+        # short.  Extend the resumable Python cache and retry the native
+        # factorization instead of stopping, when explicitly requested.
+        def execute_factorization() -> RsrsRunResult | dict[str, Any]:
+            return run_rsrs(
+                cache_path,
+                definition.get("rsrs", {}),
+                output=output,
+                error_probes=error_probes,
+                error_seed=error_seed,
+                gmres_options=gmres_options,
+                operator_spec=operator_spec,
+                sampling_operator_spec=sampling_operator_spec,
+                spectral_options=spectral_options,
+                historical_options=historical_options,
+                execution_options=definition.get("execution", {}),
+                environment_options=environment,
+                case_definition=definition,
+                case_fingerprint=case_fingerprint,
+                catalog_path=catalog_path,
+                sample_limit=sample_limit,
+                operator=target_operator,
+                sampling_operator=sampling_operator,
+                assembly_accounting=assembly_accounting,
+                sampling_report=sampling_report,
+                timing_options=timing_options,
+                sample_use=sample_use,
+                sampling_policy=sampling_policy,
+            )
+
+        extensions = 0
+        while True:
+            try:
+                return execute_factorization()
+            except RuntimeError as error:
+                message = str(error)
+                if not auto_extend or "sample" not in message.lower() or extensions >= extension_limit:
+                    raise
+                request = _parse_sample_request(
+                    message,
+                    available=available_sample_count,
+                    selected=loaded_sample_count,
+                )
+                additional = int(request.get("additional_rows", 0))
+                if additional <= 0:
+                    raise
+                new_target = available_sample_count + additional
+                if max_samples is not None and new_target > max_samples:
+                    request["max_samples"] = max_samples
+                    request["available_after_cap"] = available_sample_count
+                    print(
+                        "[experiment] RSRS stopped: requested extension exceeds "
+                        f"sampling.max_samples={max_samples}",
+                        flush=True,
+                    )
+                    raise RuntimeError(json.dumps(request, sort_keys=True)) from error
+                print(
+                    "[experiment] extending sample cache "
+                    f"extension={extensions + 1}/{extension_limit} "
+                    f"old_rows={available_sample_count} new_rows={new_target}",
+                    flush=True,
+                )
+                sample_operator(
+                    ParallelSamplingConfig(
+                        operator=sampling_operator_spec,
+                        sample_count=new_target,
+                        output=cache_path,
+                        workers=sampling_workers,
+                        batch_size=sampling_batch_size,
+                        blas_threads=sampling_blas_threads,
+                        openmp_threads=sampling_openmp_threads,
+                        seed=sampling_seed,
+                        test_distribution=sampling_test_distribution,
+                        sparse_inverse_density=sampling_sparse_inverse_density,
+                        generator_version=sampling_generator_version,
+                        symmetry=sampling_symmetry,
+                        validation="none",
+                        store_test_matrices=store_test_matrices,
+                        workspace=None if sampling_workspace is None else Path(sampling_workspace),
+                        environment=environment,
+                    )
+                )
+                available_sample_count = new_target
+                loaded_sample_count = new_target
+                sample_limit = None
+                extensions += 1
     finally:
         if temporary_cache is not None:
             temporary_cache.cleanup()

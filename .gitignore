@@ -29,3 +29,4 @@ vendor/
 
 # Generated experiment outputs and reports
 results/
+piecharts/

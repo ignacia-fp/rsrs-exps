@@ -117,6 +117,9 @@ never asks RSRS to sample implicitly: insufficient rows produce a structured
 error so the user can choose whether to extend the cache and rerun.
 In JSON cases, `sampling.save_samples=false` keeps the generated samples only
 for the duration of that experiment; `true` retains the resumable cache.
+For memory-constrained runs, `sampling.storage="hdf5"` writes the sketches to
+the native RSRS cache format; the Rust working cache then releases inactive
+DOF columns level by level. Ephemeral runs select this format automatically.
 
 See [Python experiment pipeline](docs/PYTHON_EXPERIMENT_PIPELINE.md) and
 [Python-first RSRS architecture](docs/PYTHON_RSRS_ARCHITECTURE.md) for the
@@ -129,7 +132,25 @@ test-row recipe. The runner automatically passes those sketches and seeds to
 native RSRS, which regenerates test rows in Rust without a second dense copy.
 Full and legacy caches continue to use the original four-array hand-off.
 Select `"execution": {"sample_handoff": "arrays"}` to force the latter, or
-`"sketches"` to require the memory-saving path.
+`"sketches"` to require seed regeneration, or `"hdf5"` to force the compact
+out-of-core working-cache path.
+
+Native level checkpoints can be enabled with
+`execution.checkpoint_directory`. They are published atomically after each
+completed level and contain the active-column map and timing/sample counters.
+After a successful factorization, the runner also writes
+`factor_snapshot.json` in that directory. A later run reuses that complete
+factor snapshot by default (`execution.checkpoint_resume: true`), recreating
+the requested Rayon apply pool. Set it to `false` to force refactorization.
+The factor snapshot is portable JSON and materializes pivot storage, so it is
+larger than an in-memory LU representation. For HDF5 hand-offs, the runner
+also reopens the matching compacted workspace generation and restores the
+completed cycles before continuing at the recorded next level. Array/sketch
+hand-offs still use complete-factor snapshots only because they do not retain
+a persistent transformed workspace.
+When memory profiling is enabled by checkpointing, timing output also includes
+`checkpoint_memory` points and writes `checkpoint_memory.png`/`.pdf`, showing
+resident and peak RSS at each completed level.
 
 To run several parameter cases in one Python process and reuse identical
 physical operators, put them in an array (or `{ "cases": [...] }`) and run:

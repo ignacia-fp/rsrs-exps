@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -321,6 +322,13 @@ class SampleCache:
     def chunks_dir(self) -> Path:
         return self.path / "chunks"
 
+    @property
+    def hdf5_path(self) -> Path | None:
+        """Return the canonical sketch-only HDF5 file, when present."""
+
+        candidate = self.path / "samples.h5"
+        return candidate if candidate.is_file() else None
+
     def chunk_paths(self) -> list[Path]:
         return sorted(self.chunks_dir.glob("batch_*.npz"))
 
@@ -511,3 +519,154 @@ def assemble_cache(
     for output in outputs.values():
         output.flush()
     return SampleCache(path)
+
+
+def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path:
+    """Write the canonical sketch-only HDF5 cache consumed by native RSRS.
+
+    The worker/consolidation path remains unchanged: it writes row-ordered
+    NumPy memmaps first, then this routine streams only the sketch families to
+    HDF5.  Dense test matrices are never copied to HDF5; Rust regenerates them
+    from the deterministic recipes in ``metadata_json``.  Removing the
+    intermediate memmaps after a successful export makes this suitable for
+    single runs on small filesystems while preserving ``manifest.json`` and
+    the reusable seed recipe.
+    """
+    try:
+        import h5py
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise ImportError("HDF5 sample storage requires h5py") from exc
+
+    manifest = cache.manifest
+    if manifest.get("format") == "legacy_multipart_hdf5":
+        raise ValueError("cannot convert a legacy multipart cache in place")
+    names = ["y_sketch"]
+    if manifest.get("has_z"):
+        names.append("z_sketch")
+    arrays = cache.arrays(mmap_mode="r")
+    missing = [name for name in names if name not in arrays]
+    if missing:
+        raise ValueError(f"cache is missing sketch families: {missing}")
+    dtype = np.dtype(manifest["dtype"])
+    scalar_kind = "complex64" if dtype == np.dtype("complex64") else (
+        "complex64" if dtype == np.dtype("complex128") else "real64"
+    )
+    # The native schema currently stores f64/complex128 HDF5 caches.  Keep the
+    # guard explicit rather than silently down-casting a user's samples.
+    if dtype not in {np.dtype("float64"), np.dtype("complex128")}:
+        raise ValueError("canonical HDF5 handoff currently supports float64 and complex128")
+    generator = dict(manifest.get("test_generator", {}))
+    distribution = str(generator.get("distribution", "gaussian")).lower()
+    if distribution == "auto":
+        distribution = "circular_complex_gaussian" if np.issubdtype(dtype, np.complexfloating) else "gaussian"
+    distribution = {
+        "circular_complex_gaussian": "circular_complex_gaussian",
+        "complex_sparse_jl": "complex_sparse_jl",
+        "sparse_jl": "sparse_jl",
+        "srht": "srht",
+    }.get(distribution, "gaussian")
+    family_generator = lambda family: {
+        "version": int(generator.get("version", 2)),
+        "seed": int(generator.get("seed", manifest.get("seed", 0))),
+        "family": family,
+        "distribution": distribution,
+        "sparse_inverse_density": int(generator.get("sparse_inverse_density", 8)),
+    }
+    def recipe_digest(family: str) -> bytes:
+        digest = hashlib.sha256(b"rsrs-test-recipe-v1\0")
+        digest.update(int(generator.get("version", 2)).to_bytes(4, "little"))
+        digest.update(int(generator.get("seed", manifest.get("seed", 0))).to_bytes(8, "little"))
+        digest.update(bytes((0 if family == "y" else 1,)))
+        distribution_codes = {
+            "gaussian": 0, "circular_complex_gaussian": 1,
+            "sparse_jl": 2, "complex_sparse_jl": 3, "srht": 4,
+        }
+        digest.update(bytes((distribution_codes[distribution],)))
+        if distribution in {"sparse_jl", "complex_sparse_jl"}:
+            digest.update(int(generator.get("sparse_inverse_density", 8)).to_bytes(4, "little"))
+        digest.update((0).to_bytes(8, "little"))
+        digest.update(rows.to_bytes(8, "little"))
+        digest.update(columns.to_bytes(8, "little"))
+        return digest.digest()
+
+    def sketch_digest(values: np.ndarray) -> bytes:
+        digest = hashlib.sha256()
+        digest.update((0).to_bytes(8, "little"))
+        digest.update(rows.to_bytes(8, "little"))
+        digest.update(columns.to_bytes(8, "little"))
+        if np.iscomplexobj(values):
+            interleaved = np.empty(values.size * 2, dtype="<f8")
+            interleaved[0::2] = np.asarray(values.real, dtype="<f8").ravel(order="C")
+            interleaved[1::2] = np.asarray(values.imag, dtype="<f8").ravel(order="C")
+            digest.update(interleaved.tobytes())
+        else:
+            digest.update(np.asarray(values, dtype="<f8").ravel(order="C").tobytes())
+        return digest.digest()
+    metadata = {
+        "format_version": 2,
+        "scalar_kind": scalar_kind,
+        "operator_dimension": int(manifest["dimension"]),
+        "y_test": {
+            "rows": int(manifest["sample_count"]),
+            "columns": int(manifest["dimension"]),
+            "generator": family_generator("y"),
+        },
+        "z_test": ({
+            "rows": int(manifest["sample_count"]),
+            "columns": int(manifest["dimension"]),
+            "generator": family_generator("z"),
+        } if manifest.get("has_z") else None),
+        "z_mode": "transpose" if manifest.get("has_z") else None,
+        "operator_fingerprint": list(hashlib.sha256(
+            str(manifest.get("fingerprint", "")).encode("utf8")
+        ).digest()),
+        "annotations": {"source": "rsrs-experiments", "storage": "sketch_only"},
+    }
+    path = cache.path / "samples.h5"
+    rows = int(manifest["sample_count"])
+    columns = int(manifest["dimension"])
+    # Keep HDF5 chunks bounded independently of the operator width.  A fixed
+    # 64-row chunk would be hundreds of MiB for the 200k-DOF cases.
+    chunk_rows = max(1, min(rows, (8 * 1024 * 1024) // max(8 * columns, 1)))
+    with h5py.File(path, "w") as file:
+        file.attrs["cache_kind"] = "rsrs_sketch_cache"
+        file.attrs["format_version"] = 2
+        file.attrs["digest_algorithm"] = "sha256"
+        file.attrs["committed_rows"] = rows
+        file.attrs["metadata_json"] = json.dumps(metadata, separators=(",", ":"))
+        sketches = file.create_group("sketches")
+        for family, name in (("y", "y_sketch"), ("z", "z_sketch")):
+            if name not in arrays:
+                continue
+            group = sketches.create_group(family)
+            values = arrays[name]
+            group.create_dataset("real", shape=(rows, columns), dtype=np.float64,
+                                 chunks=(chunk_rows, columns))[:] = np.asarray(values.real if np.iscomplexobj(values) else values)
+            if np.iscomplexobj(values):
+                group.create_dataset("imag", shape=(rows, columns), dtype=np.float64,
+                                     chunks=(chunk_rows, columns))[:] = np.asarray(values.imag)
+        manifests = file.create_group("manifests")
+        manifests.create_dataset("first_row", data=np.asarray([0], dtype=np.uint64))
+        manifests.create_dataset("rows", data=np.asarray([rows], dtype=np.uint64))
+        manifest_digest = np.zeros((1, 4, 32), dtype=np.uint8)
+        manifest_digest[0, 0] = np.frombuffer(recipe_digest("y"), dtype=np.uint8)
+        manifest_digest[0, 1] = np.frombuffer(sketch_digest(arrays["y_sketch"]), dtype=np.uint8)
+        if "z_sketch" in arrays:
+            manifest_digest[0, 2] = np.frombuffer(recipe_digest("z"), dtype=np.uint8)
+            manifest_digest[0, 3] = np.frombuffer(sketch_digest(arrays["z_sketch"]), dtype=np.uint8)
+        manifests.create_dataset("sha256", data=manifest_digest)
+    if remove_arrays:
+        arrays_dir = cache.path / "arrays"
+        for item in arrays_dir.glob("*.npy"):
+            item.unlink()
+        try:
+            arrays_dir.rmdir()
+        except OSError:
+            pass
+    manifest_path = cache.path / "manifest.json"
+    manifest["format"] = "hdf5"
+    manifest["hdf5_file"] = "samples.h5"
+    manifest["stored_families"] = names
+    manifest["test_storage"] = "regenerate"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return path

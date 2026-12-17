@@ -48,6 +48,7 @@
     "catalog": null,
     "execution": {
       "sample_handoff": "auto",
+      "checkpoint_retention": null,
       "factorization_blas_threads": 1,
       "factorization_openmp_threads": 1,
       "rsrs_apply_blas_threads": 1,
@@ -71,6 +72,9 @@
       "validation_workers": 4,
       "validation_batch_size": 10,
       "validation_tolerance": 0.0005,
+      "policy": "fixed_then_extend",
+      "sample_use": "full_cache",
+      "max_samples": null,
       "store_test_matrices": false,
       "workspace": null
     },

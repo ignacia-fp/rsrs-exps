@@ -52,3 +52,77 @@ def test_timing_outputs_write_optional_gmres_pie(tmp_path):
     assert (tmp_path / "timing_report.json").is_file()
     assert timing["pie_charts"]["status"] in {"complete", "matplotlib_not_installed"}
     assert json.loads((tmp_path / "timing_report.json").read_text())["break_even_rhs"]
+
+
+def test_checkpoint_memory_components_are_reported(tmp_path):
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "level-1.h5").write_bytes(b"x" * 1024)
+    report = _report()
+    report["cache"] = str(tmp_path / "sample-cache")
+    report["execution"] = {
+        "checkpoint_artifacts": {"checkpoint_directory": str(checkpoint_dir)}
+    }
+    report["dimension"] = 100
+    report["rsrs"] = {
+        "statistics": {
+            "levels": [
+                {
+                    "level": 0,
+                    "boxes": 2,
+                    "elapsed_seconds": 1.0,
+                    "active_dofs_after": 80,
+                    "retained_factor_bytes": 2000,
+                    "sample_cache_budget_bytes": 3000,
+                    "resident_memory_bytes": 10000,
+                    "peak_resident_memory_bytes": 12000,
+                }
+            ],
+            "cycles": [],
+        }
+    }
+    timing = build_timing_report(report)
+    point = timing["checkpoint_memory"][0]
+    assert point["factor_memory_bytes"] == 2000
+    assert point["sample_cache_memory_bytes"] == 3000
+    assert point["checkpoint_disk_bytes"] == 1024
+    assert point["total_disk_bytes"] == 1024
+    assert timing["disk_artifacts"]["checkpoint_bytes"] == 1024
+    assert len(timing["disk_artifacts"]["checkpoint_files"]) == 1
+    plotted = write_timing_outputs(tmp_path / "plots", report)
+    if plotted["pie_charts"]["status"] == "complete":
+        assert (tmp_path / "plots" / "checkpoint_memory.png").is_file()
+        assert (tmp_path / "plots" / "checkpoint_disk.png").is_file()
+
+
+def test_sample_cache_memory_tracks_rows_and_remaining_dofs():
+    report = _report()
+    report["dimension"] = 100
+    report["rsrs"] = {
+        "dimension": 100,
+        "used_sample_rows": 100,
+        "sample_buffer_bytes": 10000,
+        "statistics": {
+            "levels": [
+                {
+                    "level": 1,
+                    "boxes": 2,
+                    "active_dofs_after": 50,
+                    "maximum_sample_rows_used": 50,
+                },
+                {
+                    "level": 0,
+                    "boxes": 1,
+                    "active_dofs_after": 10,
+                    "maximum_sample_rows_used": 100,
+                },
+            ],
+            "cycles": [],
+        },
+    }
+    timing = build_timing_report(report)
+    points = {point["level"]: point for point in timing["checkpoint_memory"]}
+    assert points[1]["sample_cache_memory_bytes"] == 2500
+    assert points[0]["sample_cache_memory_bytes"] == 1000
+    # The full selected cache remains a separate, constant availability value.
+    assert all(point["sample_cache_available_bytes"] == 10000 for point in points.values())

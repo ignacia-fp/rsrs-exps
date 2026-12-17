@@ -143,6 +143,10 @@ DEFAULTS: dict[str, Any] = {
         # factorization; tolerance-ranked plans are tested by RSRS itself.
         "load_count": None,
         "save_samples": True,
+        # ``hdf5`` keeps only sketches in the reusable raw cache and lets
+        # native RSRS compact the working copy as active DOFs disappear.
+        # Ephemeral single runs select this automatically when omitted.
+        "storage": "auto",
         "workers": 1,
         "batch_size": 10,
         "seed": 0,

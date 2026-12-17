@@ -17,7 +17,7 @@ RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
 # Pin the Python extension to the exact modular-RSRS commit used by the
 # current local checkout.  Users can override this explicitly when testing a
 # different revision.
-RSRS_REPO_REF="${RSRS_REPO_REF:-51fb8589e67b9f985e37b12896d9ad1ffa651d11}"
+RSRS_REPO_REF="${RSRS_REPO_REF:-87d6badc8d885c74289453f93e668a3565e56634}"
 SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
 SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
@@ -252,14 +252,95 @@ configure_hdf5_runtime_env() {
     fi
   fi
 
+  # Ubuntu/Debian multi-arch fallback when h5cc is not on PATH.
+  if [ -z "$prefix" ] && [ -f /usr/include/hdf5/serial/hdf5.h ]; then
+    prefix="/usr"
+  fi
+
   if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
     echo "[setup] ERROR: BUILD_RSRS_HDF5=1 but no HDF5 installation was found."
     echo "[setup] Load an HDF5 1.x module or set HDF5_DIR explicitly."
     exit 1
   fi
 
-  if [ ! -d "$prefix/include" ] || [ ! -d "$prefix/lib" ]; then
+  # Explicit Ubuntu/Debian staging path. Do this before the generic prefix
+  # logic so h5cc's /usr prefix cannot hide the multi-arch library layout.
+  if [ "$system" != "Darwin" ] && [ -f /usr/include/hdf5/serial/hdf5.h ]; then
+    staged="$DEPS_DIR/hdf5-prefix"
+    rm -rf "$staged/include" "$staged/lib"
+    mkdir -p "$staged/include" "$staged/lib"
+    cp -a /usr/include/hdf5/serial/. "$staged/include/"
+    local serial_library="$(find /usr/lib /lib -type f -name 'libhdf5_serial.so.*' 2>/dev/null | head -1)"
+    if [ -z "$serial_library" ]; then
+      echo "[setup] ERROR: Ubuntu HDF5 headers found but libhdf5_serial is missing."
+      exit 1
+    fi
+    cp -L "$serial_library" "$staged/lib/libhdf5.so"
+    for library in /usr/lib/*/hdf5/serial/libhdf5*.so* /usr/lib/*/libhdf5*.so*; do
+      [ -e "$library" ] || continue
+      cp -L "$library" "$staged/lib/$(basename "$library")"
+    done
+    prefix="$staged"
+  fi
+
+  # Debian/Ubuntu ship serial HDF5 below include/hdf5/serial and use the
+  # libhdf5_serial name. hdf5-rust expects the conventional prefix layout,
+  # so create a small private compatibility prefix instead of modifying /usr.
+  local staged="$DEPS_DIR/hdf5-prefix"
+  if [ -f "$staged/include/hdf5.h" ] && [ -f "$staged/lib/libhdf5.so" ]; then
+    prefix="$staged"
+  elif [ -f "$prefix/include/hdf5/serial/hdf5.h" ] && [ -d "$prefix/lib" ] \
+      && [ ! -f "$prefix/include/hdf5.h" ]; then
+    mkdir -p "$staged/include" "$staged/lib"
+    rm -f "$staged/include/hdf5.h" "$staged/lib/libhdf5.so"
+    ln -s "$prefix/include/hdf5/serial/hdf5.h" "$staged/include/hdf5.h"
+    for header in "$prefix/include/hdf5/serial"/*.h; do
+      ln -sfn "$header" "$staged/include/$(basename "$header")"
+    done
+    local library
+    library="$(find "$prefix/lib" /usr/lib /usr/lib64 -type f -name 'libhdf5_serial.so*' 2>/dev/null | head -1)"
+    if [ -z "$library" ]; then
+      echo "[setup] ERROR: Debian HDF5 headers found but libhdf5_serial is missing."
+      exit 1
+    fi
+    cp -L "$library" "$staged/lib/libhdf5.so"
+    # Debian multi-arch packages keep the companion HDF5 libraries in a
+    # separate hdf5/serial directory.  h5py and hdf5-rust load these through
+    # the conventional libhdf5.so name, so expose the complete set in the
+    # private prefix as well.
+    for library in \
+      /usr/lib/*/hdf5/serial/libhdf5*.so* \
+      /usr/lib/*/libhdf5*.so*; do
+      [ -e "$library" ] || continue
+      cp -L "$library" "$staged/lib/$(basename "$library")"
+    done
+    prefix="$staged"
+  fi
+
+  # Refresh an existing staged prefix too. Docker dependency volumes can
+  # outlive the image, so merely checking for one old symlink is insufficient
+  # and can leave hdf5-rust unable to discover the runtime library.
+  if [ "$prefix" = "$staged" ]; then
+    local runtime_library=""
+    runtime_library="$(find /usr/lib /lib -type f -name 'libhdf5.so*' 2>/dev/null | head -1)"
+    if [ -n "$runtime_library" ]; then
+      cp -L "$runtime_library" "$staged/lib/libhdf5.so"
+    fi
+    for library in \
+      /usr/lib/*/hdf5/serial/libhdf5*.so* \
+      /usr/lib/*/libhdf5*.so*; do
+      [ -e "$library" ] || continue
+      cp -L "$library" "$staged/lib/$(basename "$library")"
+    done
+  fi
+
+  if [ ! -d "$prefix/include" ] || [ ! -d "$prefix/lib" ] || [ ! -f "$prefix/include/hdf5.h" ]; then
     echo "[setup] ERROR: HDF5_DIR does not contain include/ and lib/: $prefix"
+    exit 1
+  fi
+  if [ ! -s "$prefix/lib/libhdf5.so" ]; then
+    echo "[setup] ERROR: HDF5 runtime library is missing at $prefix/lib/libhdf5.so"
+    find /usr/lib /lib -name 'libhdf5*.so*' -print 2>/dev/null | head -20 || true
     exit 1
   fi
 
@@ -275,6 +356,14 @@ configure_hdf5_runtime_env() {
   export HDF5_DIR="$prefix"
   prepend_path_var CPATH "$prefix/include"
   prepend_path_var LIBRARY_PATH "$prefix/lib"
+  # Keep Debian's multi-arch HDF5 runtime directories visible as well as the
+  # compatibility prefix. This is needed when h5py probes libhdf5 via ctypes.
+  for hdf5_libdir in /usr/lib/*/hdf5/serial /usr/lib/*; do
+    [ -d "$hdf5_libdir" ] || continue
+    if compgen -G "$hdf5_libdir/libhdf5*.so*" >/dev/null 2>&1; then
+      prepend_path_var LD_LIBRARY_PATH "$hdf5_libdir"
+    fi
+  done
   case "$system" in
     Darwin) prepend_path_var DYLD_LIBRARY_PATH "$prefix/lib" ;;
     *) prepend_path_var LD_LIBRARY_PATH "$prefix/lib" ;;

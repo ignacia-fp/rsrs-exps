@@ -73,6 +73,14 @@ per leaf. Fixed rank `k` uses `4*k`, `6*k`, or `8*k` for `geometry_class` equal
 to `square`, `surface`, or `volume`, respectively. An explicit positive
 `leaf_size` overrides this policy.
 
+Sampling can use the complete cache or the native conservative budget for each
+RSRS level. Set `sampling.sample_use` to `"level_budget"` (or
+`sampling.policy` to `"planner_budget"`) to load only the largest planned
+prefix and pass the per-level budgets to Rust. The selected budgets and the
+resulting numerical errors are recorded in `rsrs_report.json` and
+`errors_report.json`. The helper `scripts/compare_rsrs_error_reports.py`
+prints a metric-by-metric comparison between two error reports.
+
 ## GMRES modes
 
 Set `diagnostics.gmres.mode` to one of:
@@ -185,6 +193,13 @@ Set `sampling.save_samples` to `true` to retain a reusable cache. Set it to
 `false` to generate an isolated temporary cache for this factorisation only;
 the samples are removed after errors and solves finish. Ephemeral sampling
 does not require a `sample_cache` path.
+
+`sampling.storage` may be `"npy"`, `"hdf5"`, or `"auto"` (the default).
+`auto` selects HDF5 for ephemeral runs and the existing NumPy cache for
+reusable bundles. HDF5 caches contain sketches and deterministic test recipes;
+native RSRS creates a separate compact working copy and releases inactive DOF
+columns at level boundaries. Set `execution.sample_handoff` to `"hdf5"` to
+require this path when loading a cache.
 
 By default, new reusable caches store only the sketches `y_sketch` and
 `z_sketch`. Test matrices are regenerated exactly at load time from the
@@ -422,3 +437,15 @@ exactly one nonzero per global column in every complete
 reproduce an existing cache generated with independent Bernoulli occupancy.
 For complex operators use `complex_sparse_jl`; new configurations reject a
 real `sparse_jl` test matrix embedded in complex arithmetic.
+
+### Checkpoint retention
+
+Set `execution.checkpoint_retention` to control disk usage during resumable
+HDF5 factorization:
+
+- `null`: retain all compact checkpoints (the default);
+- `1`: retain only the newest checkpoint (recommended for quota-limited runs);
+- `N`: retain the newest `N` checkpoints.
+
+The timing report records the raw sample cache, every retained checkpoint file,
+their individual sizes, and the total disk footprint.

@@ -1,0 +1,101 @@
+{
+  "operator": {
+    "operator_type": "bempp_cl_laplace_single_layer",
+    "parameters": {
+      "grid": "/shared/home/mibfp20/rsrs-exps/results/grids/sphere_surface_h1e-2_299510.msh",
+      "assembler": "fmm",
+      "fmm_backend": "kifmm",
+      "precision": "double",
+      "expansion_order": 16,
+      "ncrit": 400,
+      "near_field_representation": "evaluate",
+      "fmm_depth": 6,
+      "regular_quadrature": 4,
+      "singular_quadrature": 4
+    }
+  },
+  "sampling_operator": {
+    "operator_type": "bempp_cl_laplace_single_layer",
+    "parameters": {
+      "grid": "/shared/home/mibfp20/rsrs-exps/results/grids/sphere_surface_h1e-2_299510.msh",
+      "assembler": "fmm",
+      "fmm_backend": "kifmm",
+      "precision": "double",
+      "expansion_order": 3,
+      "ncrit": 400,
+      "near_field_representation": "evaluate",
+      "fmm_depth": 4,
+      "regular_quadrature": 2,
+      "singular_quadrature": 4
+    }
+  },
+  "sample_cache": "/shared/home/mibfp20/rsrs-exps/results/sample_cache/bemppcl_laplace_sphere_h1e-2_kifmm_sampling_order3",
+  "output": "/shared/home/mibfp20/rsrs-exps/results/bemppcl_laplace_sphere_h1e-2_kifmm_rsrs_sampling_order3_16threads",
+  "sampling": {
+    "target": 4080,
+    "workers": 2,
+    "batch_size": 10,
+    "blas_threads": 1,
+    "openmp_threads": 1,
+    "seed": 0,
+    "symmetry": "symmetric",
+    "validation": "sampled",
+    "validation_workers": 2,
+    "validation_batch_size": 10,
+    "save_samples": true,
+    "store_test_matrices": false
+  },
+  "rsrs": {
+    "oversampling": 160,
+    "oversampling_diag_blocks": 16,
+    "min_num_samples": 0,
+    "initial_num_samples": 0,
+    "tol_null": 1e-16,
+    "tol_id": 40,
+    "rank_selection": "fixed",
+    "tol_ext_near": 1e-16,
+    "tol_diag_ext": 1e-16,
+    "min_rank": 1,
+    "min_level": 1,
+    "max_tree_depth": 6,
+    "leaf_size": 180,
+    "symmetry": "Symmetric",
+    "fixed_rank_sampling_mode": "PerLevel",
+    "nonsymmetric_id_combination": "Concat",
+    "null_method": "Projection",
+    "qr_method": "RRQR",
+    "near_block_extraction_method": "LuLstSq",
+    "diag_block_extraction_method": "LuLstSq",
+    "near_pivot_method": "LuHybrid",
+    "diagonal_pivot_method": "LuHybrid",
+    "rank_picking": "Min",
+    "fact_type": "Joint",
+    "factorization_threads": 16,
+    "apply_threads": 16,
+    "flush_factors": false,
+    "store_far": false
+  },
+  "execution": {
+    "factorization_blas_threads": 1,
+    "factorization_openmp_threads": 1,
+    "rsrs_apply_blas_threads": 1,
+    "rsrs_apply_openmp_threads": 1,
+    "target_openmp_threads": 16
+  },
+  "diagnostics": {
+    "error_probes": 4,
+    "error_seed": 1701,
+    "spectral": {"enabled": false},
+    "historical_errors": {"application_samples": 0, "adjoint_samples": 0},
+    "gmres": {"mode": "none"},
+    "timing": {"runtime_logging": true, "include_gmres_pie": false}
+  },
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "16",
+    "BEMPP_KIFMM_LIBRARY": "/shared/home/mibfp20/rsrs-exps/external/kifmm-for-rsrs/kifmm/python/kifmm_py/_kifmm_rs/lib_kifmm_rs.so",
+    "LD_LIBRARY_PATH": "/shared/home/mibfp20/opt/mesa-glu/usr/lib64:/shared/home/mibfp20/opt/openblas/lib"
+  }
+}
