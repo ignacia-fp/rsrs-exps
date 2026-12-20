@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,6 +15,14 @@ import numpy as np
 
 
 FAMILIES = ("y_test", "y_sketch", "z_test", "z_sketch")
+
+
+def write_cache_json(path: Path, payload: dict) -> None:
+    """Publish metadata only after the entire JSON payload has been written."""
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(json.dumps(payload, indent=2, default=str) + "\n")
+        temporary.replace(path)
 
 
 def _load_legacy_family(directory: Path, prefix: str, *, max_rows: int | None = None) -> np.ndarray:
@@ -453,6 +463,25 @@ class SampleCache:
                 yield path, {name: np.asarray(data[name]) for name in data.files}
 
 
+def read_cache_rows(path: Path, start: int, stop: int) -> np.ndarray:
+    """Read just the requested rows from a numeric row-ordered sample file."""
+    with path.open("rb") as stream:
+        version = np.lib.format.read_magic(stream)
+        if version == (1, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
+        elif version == (2, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
+        else:
+            raise ValueError(f"Unsupported sample array version {version}")
+        if dtype.hasobject or len(shape) != 2 or not 0 <= start <= stop <= shape[0]:
+            raise ValueError(f"Invalid sample array or row range in {path}")
+        if fortran:
+            return np.load(path, mmap_mode="r")[start:stop].copy()
+        cols = shape[1]
+        stream.seek(start * cols * dtype.itemsize, 1)
+        return np.fromfile(stream, dtype=dtype, count=(stop-start)*cols).reshape(stop-start, cols)
+
+
 def assemble_cache(
     path: Path,
     batch_results: list[dict],
@@ -486,38 +515,40 @@ def assemble_cache(
     )
     arrays_dir = path / "arrays"
     arrays_dir.mkdir(parents=True, exist_ok=True)
-    outputs = {
-        name: np.lib.format.open_memmap(
-            arrays_dir / f"{name}.npy", mode="w+", dtype=dtype, shape=(total, dimension)
-        )
-        for name in names
-    }
-    for item in ordered:
-        with np.load(item["chunk"]) as chunk:
-            row_slice = slice(item["row_start"], item["row_stop"])
+    with TemporaryDirectory(dir=arrays_dir) as staging:
+        with ExitStack() as files:
+            outputs = {}
             for name in names:
-                if name in chunk:
-                    values = np.asarray(chunk[name])
-                elif name.endswith("_test"):
-                    family = 0 if name == "y_test" else 1
-                    values = test_rows(
-                        dimension,
-                        item["row_start"],
-                        item["row_stop"],
-                        seed,
-                        family,
-                        dtype,
-                        distribution,
-                        sparse_inverse_density,
-                        generator_version,
-                    )
-                else:
-                    raise RuntimeError(f"{item['chunk']}: missing {name}")
-                if values.shape != (item["row_stop"] - item["row_start"], dimension):
-                    raise RuntimeError(f"{item['chunk']}: invalid {name} shape {values.shape}")
-                outputs[name][row_slice] = values
-    for output in outputs.values():
-        output.flush()
+                stream = files.enter_context((Path(staging) / f"{name}.npy").open("wb"))
+                np.lib.format.write_array_header_1_0(stream, {
+                    "descr": dtype.str, "fortran_order": False, "shape": (total, dimension),
+                })
+                outputs[name] = stream
+            for item in ordered:
+                with np.load(item["chunk"]) as chunk:
+                    for name in names:
+                        if name in chunk:
+                            values = np.asarray(chunk[name])
+                        elif name.endswith("_test"):
+                            family = 0 if name == "y_test" else 1
+                            values = test_rows(
+                                dimension,
+                                item["row_start"],
+                                item["row_stop"],
+                                seed,
+                                family,
+                                dtype,
+                                distribution,
+                                sparse_inverse_density,
+                                generator_version,
+                            )
+                        else:
+                            raise RuntimeError(f"{item['chunk']}: missing {name}")
+                        if values.shape != (item["row_stop"] - item["row_start"], dimension):
+                            raise RuntimeError(f"{item['chunk']}: invalid {name} shape {values.shape}")
+                        np.ascontiguousarray(values, dtype=dtype).tofile(outputs[name])
+        for name in names:
+            (Path(staging) / f"{name}.npy").replace(arrays_dir / f"{name}.npy")
     return SampleCache(path)
 
 
@@ -543,8 +574,8 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
     names = ["y_sketch"]
     if manifest.get("has_z"):
         names.append("z_sketch")
-    arrays = cache.arrays(mmap_mode="r")
-    missing = [name for name in names if name not in arrays]
+    arrays = {name: cache.path / "arrays" / f"{name}.npy" for name in names}
+    missing = [name for name in names if not arrays[name].is_file()]
     if missing:
         raise ValueError(f"cache is missing sketch families: {missing}")
     dtype = np.dtype(manifest["dtype"])
@@ -589,19 +620,6 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
         digest.update(columns.to_bytes(8, "little"))
         return digest.digest()
 
-    def sketch_digest(values: np.ndarray) -> bytes:
-        digest = hashlib.sha256()
-        digest.update((0).to_bytes(8, "little"))
-        digest.update(rows.to_bytes(8, "little"))
-        digest.update(columns.to_bytes(8, "little"))
-        if np.iscomplexobj(values):
-            interleaved = np.empty(values.size * 2, dtype="<f8")
-            interleaved[0::2] = np.asarray(values.real, dtype="<f8").ravel(order="C")
-            interleaved[1::2] = np.asarray(values.imag, dtype="<f8").ravel(order="C")
-            digest.update(interleaved.tobytes())
-        else:
-            digest.update(np.asarray(values, dtype="<f8").ravel(order="C").tobytes())
-        return digest.digest()
     metadata = {
         "format_version": 2,
         "scalar_kind": scalar_kind,
@@ -628,33 +646,49 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
     # Keep HDF5 chunks bounded independently of the operator width.  A fixed
     # 64-row chunk would be hundreds of MiB for the 200k-DOF cases.
     chunk_rows = max(1, min(rows, (8 * 1024 * 1024) // max(8 * columns, 1)))
-    with h5py.File(path, "w") as file:
-        file.attrs["cache_kind"] = "rsrs_sketch_cache"
-        file.attrs["format_version"] = 2
-        file.attrs["digest_algorithm"] = "sha256"
-        file.attrs["committed_rows"] = rows
-        file.attrs["metadata_json"] = json.dumps(metadata, separators=(",", ":"))
-        sketches = file.create_group("sketches")
-        for family, name in (("y", "y_sketch"), ("z", "z_sketch")):
-            if name not in arrays:
-                continue
-            group = sketches.create_group(family)
-            values = arrays[name]
-            group.create_dataset("real", shape=(rows, columns), dtype=np.float64,
-                                 chunks=(chunk_rows, columns))[:] = np.asarray(values.real if np.iscomplexobj(values) else values)
-            if np.iscomplexobj(values):
-                group.create_dataset("imag", shape=(rows, columns), dtype=np.float64,
-                                     chunks=(chunk_rows, columns))[:] = np.asarray(values.imag)
-        manifests = file.create_group("manifests")
-        manifests.create_dataset("first_row", data=np.asarray([0], dtype=np.uint64))
-        manifests.create_dataset("rows", data=np.asarray([rows], dtype=np.uint64))
-        manifest_digest = np.zeros((1, 4, 32), dtype=np.uint8)
-        manifest_digest[0, 0] = np.frombuffer(recipe_digest("y"), dtype=np.uint8)
-        manifest_digest[0, 1] = np.frombuffer(sketch_digest(arrays["y_sketch"]), dtype=np.uint8)
-        if "z_sketch" in arrays:
-            manifest_digest[0, 2] = np.frombuffer(recipe_digest("z"), dtype=np.uint8)
-            manifest_digest[0, 3] = np.frombuffer(sketch_digest(arrays["z_sketch"]), dtype=np.uint8)
-        manifests.create_dataset("sha256", data=manifest_digest)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        staged_path = Path(staging) / path.name
+        digests = {}
+        with h5py.File(staged_path, "w") as file:
+            file.attrs["cache_kind"] = "rsrs_sketch_cache"
+            file.attrs["format_version"] = 2
+            file.attrs["digest_algorithm"] = "sha256"
+            file.attrs["committed_rows"] = rows
+            file.attrs["metadata_json"] = json.dumps(metadata, separators=(",", ":"))
+            sketches = file.create_group("sketches")
+            for family, name in (("y", "y_sketch"), ("z", "z_sketch")):
+                if name not in arrays:
+                    continue
+                group = sketches.create_group(family)
+                real = group.create_dataset("real", shape=(rows, columns), dtype=np.float64,
+                                            chunks=(chunk_rows, columns))
+                imag = None
+                if dtype.kind == "c":
+                    imag = group.create_dataset("imag", shape=real.shape, dtype=real.dtype, chunks=real.chunks)
+                digest = hashlib.sha256()
+                for value in (0, rows, columns):
+                    digest.update(value.to_bytes(8, "little"))
+                for start in range(0, rows, chunk_rows):
+                    stop = min(rows, start + chunk_rows)
+                    values = read_cache_rows(arrays[name], start, stop)
+                    if values.shape[1] != columns or values.dtype != dtype:
+                        raise ValueError(f"Invalid sketch shape or dtype in {arrays[name]}")
+                    real[start:stop] = values.real
+                    if imag is not None:
+                        imag[start:stop] = values.imag
+                    digest.update(np.ascontiguousarray(values, dtype=dtype.newbyteorder("<")).view(np.uint8))
+                digests[name] = digest.digest()
+            manifests = file.create_group("manifests")
+            manifests.create_dataset("first_row", data=np.asarray([0], dtype=np.uint64))
+            manifests.create_dataset("rows", data=np.asarray([rows], dtype=np.uint64))
+            manifest_digest = np.zeros((1, 4, 32), dtype=np.uint8)
+            manifest_digest[0, 0] = np.frombuffer(recipe_digest("y"), dtype=np.uint8)
+            manifest_digest[0, 1] = np.frombuffer(digests["y_sketch"], dtype=np.uint8)
+            if "z_sketch" in arrays:
+                manifest_digest[0, 2] = np.frombuffer(recipe_digest("z"), dtype=np.uint8)
+                manifest_digest[0, 3] = np.frombuffer(digests["z_sketch"], dtype=np.uint8)
+            manifests.create_dataset("sha256", data=manifest_digest)
+        staged_path.replace(path)
     if remove_arrays:
         arrays_dir = cache.path / "arrays"
         for item in arrays_dir.glob("*.npy"):
@@ -668,5 +702,5 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
     manifest["hdf5_file"] = "samples.h5"
     manifest["stored_families"] = names
     manifest["test_storage"] = "regenerate"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    write_cache_json(manifest_path, manifest)
     return path

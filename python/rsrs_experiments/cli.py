@@ -14,7 +14,6 @@ from .catalog import search_catalog, search_catalog_request
 from .configuration import load_definition, option_guide, render_script
 from .plotting import plot_error_summary, plot_gmres_residuals
 from .timing import write_timing_outputs
-from .runner import run_bundle, run_case, run_rsrs
 from .scattering import postprocess_scattering
 from .sampling import ParallelSamplingConfig, sample_operator
 
@@ -67,6 +66,8 @@ def _sample(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    from .runner import run_rsrs
+
     result = run_rsrs(
         SampleCache(args.cache),
         _json(args.options),
@@ -80,6 +81,8 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _run_case(args: argparse.Namespace) -> int:
+    from .runner import run_case
+
     result = run_case(_json(args.case))
     report = result.report if hasattr(result, "report") else result
     print(json.dumps(report, indent=2))
@@ -87,12 +90,13 @@ def _run_case(args: argparse.Namespace) -> int:
 
 
 def _run_bundle(args: argparse.Namespace) -> int:
+    from .runner import run_bundle
+
     raw = _json(str(args.cases))
     cases = raw if isinstance(raw, list) else raw.get("cases")
     if not isinstance(cases, list) or not cases:
         raise ValueError("bundle JSON must be a non-empty array or {\"cases\": [...]}")
-    results = run_bundle(cases)
-    reports = [item.report if hasattr(item, "report") else item for item in results]
+    reports = run_bundle(cases, reports_only=True)
     print(json.dumps(reports, indent=2, default=str))
     return 0
 

@@ -22,7 +22,7 @@ from threadpoolctl import threadpool_limits
 from .cache import SampleCache, export_hdf5_cache
 from .catalog import default_catalog_path, update_catalog
 from .sampling import ParallelSamplingConfig, sample_operator
-from .timing import build_timing_report
+from .timing import build_timing_report, gmres_solve_comparison
 
 
 @contextmanager
@@ -112,6 +112,9 @@ def _parse_sample_request(message: str, *, available: int, selected: int) -> dic
         "available": int(available),
         "selected": int(selected),
     }
+    context = re.search(r"level=(\d+) active_dofs=(\d+)", message)
+    if context:
+        request.update(level=int(context[1]), active_dofs=int(context[2]))
     patterns = (
         (r"need\s+(\d+)\s+additional\s+Y\s+rows.*?(\d+)\s+additional\s+Z\s+rows", "additional_y", "additional_z"),
         (r"needs\s+(\d+)\s+rows.*?has\s+(\d+)", "requested", "available_native"),
@@ -163,6 +166,10 @@ class OperatorCache:
         else:
             print(f"[experiment] reusing operator cache_key={key}", flush=True)
             return self._values[key], 0.0, False
+
+    def release(self) -> None:
+        self._values.clear()
+        gc.collect()
 
     def assembly_seconds(self, spec: Mapping[str, Any]) -> float:
         return self._assembly_seconds.get(self._key(spec), 0.0)
@@ -772,9 +779,11 @@ def _linear_operator(operator: Any) -> LinearOperator:
     )
 
 
-def _right_hand_sides(operator: Any, *, count: int, seed: int) -> np.ndarray:
+def _right_hand_sides(operator: Any, *, count: int, seed: int, source: str = "operator") -> np.ndarray:
     provider = getattr(operator, "right_hand_sides", None)
-    if callable(provider):
+    if source not in {"operator", "random"}:
+        raise ValueError(f"unknown RHS source: {source}")
+    if source == "operator" and callable(provider):
         try:
             values = np.asarray(provider(count=count))
         except (AttributeError, NotImplementedError):
@@ -800,6 +809,7 @@ def _gmres_report(
     rhs_count: int,
     seed: int,
     log_every: int = 1,
+    rhs_source: str = "operator",
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     if mode == "none":
         return {"mode": mode, "solves": {}}, {}
@@ -810,7 +820,7 @@ def _gmres_report(
     if mode in {"preconditioned", "both"} and factors is None:
         raise ValueError("preconditioned GMRES requires RSRS factors")
     matrix = _linear_operator(operator)
-    rhs = _right_hand_sides(operator, count=rhs_count, seed=seed)
+    rhs = _right_hand_sides(operator, count=rhs_count, seed=seed, source=rhs_source)
     variants = []
     if mode in {"unpreconditioned", "both"}:
         variants.append(("unpreconditioned", None))
@@ -890,6 +900,7 @@ def _gmres_report(
                 # historical RSRS experiment driver and its 500-iteration cap.
                 callback_type="legacy",
             )
+            solve_seconds = time.perf_counter() - started
             denominator = max(float(np.linalg.norm(rhs[:, column])), np.finfo(float).tiny)
             true_residual = float(
                 np.linalg.norm(_apply(operator, solution) - rhs[:, column]) / denominator
@@ -900,6 +911,7 @@ def _gmres_report(
                     "rhs": column,
                     "info": int(info),
                     "iterations": len(history),
+                    "solve_seconds": solve_seconds,
                     "recorded_residuals": history,
                     "final_true_relative_residual": true_residual,
                     "seconds": time.perf_counter() - started,
@@ -1808,6 +1820,7 @@ def run_rsrs(
     timing_options: Mapping[str, Any] | None = None,
     sample_use: str = "full_cache",
     sampling_policy: str = "fixed_then_extend",
+    case_started: float | None = None,
 ) -> RsrsRunResult:
     from bempp_rsrs import (
         RsrsSessionC32,
@@ -1820,7 +1833,6 @@ def run_rsrs(
 
     cache = cache if isinstance(cache, SampleCache) else SampleCache(Path(cache))
     manifest = cache.manifest
-    provided_sampling_operator = sampling_operator
     cached_operator_spec = manifest.get("operator")
     if operator_spec is None and cached_operator_spec is None:
         raise ValueError(
@@ -1836,8 +1848,12 @@ def run_rsrs(
         if cached_points.is_file():
             points = np.load(cached_points)
         else:
-            provided_sampling_operator = create_operator(target_operator_spec)
-            points = getattr(provided_sampling_operator, "points", None)
+            geometry_operator = sampling_operator
+            if geometry_operator is None:
+                geometry_operator = create_operator(reported_sampling_operator_spec)
+            coordinates = getattr(geometry_operator, "points", None)
+            points = None if coordinates is None else np.array(coordinates, copy=True)
+            del geometry_operator, coordinates
     elif isinstance(points, Path):
         points = np.load(points)
     if points is None:
@@ -1846,6 +1862,7 @@ def run_rsrs(
             "with the cache, or pass points explicitly"
         )
     native_options, options = _native_rsrs_configuration(dict(options))
+    native_options.setdefault("sampling", {})["sample_use"] = sample_use
     # Initialise RSRS before a backend operator whenever cached points are
     # available.  Bempp-rs and RSRS both use MPI internally, and constructing
     # the operator first can leave the second extension unable to initialise
@@ -1870,47 +1887,6 @@ def run_rsrs(
             if key not in {"planner_backend", "backend"}
         }
     session = session_type(points, json.dumps(native_session_options))
-    level_sample_rows = None
-    if sample_use == "level_budget" or sampling_policy == "planner_budget":
-        rank_config = dict(
-            native_options.get("rank", native_options.get("rank_selection", {}))
-        )
-        minimum_rank = int(
-            rank_config.get("minimum_rank", rank_config.get("min_rank", 1))
-        )
-        if minimum_rank < 1:
-            raise ValueError("minimum rank for level budgeting must be positive")
-        if not hasattr(session, "level_sample_rows"):
-            raise RuntimeError(
-                "the installed RSRS extension lacks the native per-level sample API"
-            )
-        level_sample_rows = [
-            int(value) for value in session.level_sample_rows(minimum_rank)
-        ]
-        if not level_sample_rows or any(value < 1 for value in level_sample_rows):
-            raise RuntimeError("native per-level sample planning returned no positive budgets")
-        print(
-            "[experiment] per-level sample budgeting "
-            f"minimum_rank={minimum_rank} budgets={level_sample_rows} "
-            f"required_prefix={max(level_sample_rows)}",
-            flush=True,
-        )
-    operator = operator or provided_sampling_operator or create_operator(target_operator_spec)
-    expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
-    if tuple(operator.shape) != expected_shape:
-        raise ValueError(
-            f"target operator shape {operator.shape} does not match sampled "
-            f"operator shape {expected_shape}"
-        )
-    target_points = getattr(operator, "points", None)
-    if target_points is not None:
-        target_points = np.asarray(target_points)
-        if target_points.shape != np.asarray(points).shape or not np.allclose(
-            target_points, points, rtol=1.0e-12, atol=1.0e-13
-        ):
-            raise ValueError(
-                "target and sampling operators do not use the same ordered geometry"
-            )
     available_sample_count = int(manifest["sample_count"])
     if sample_limit is not None:
         sample_limit = int(sample_limit)
@@ -1922,20 +1898,6 @@ def run_rsrs(
                 f"{available_sample_count}"
             )
     loaded_sample_count = min(available_sample_count, sample_limit or available_sample_count)
-    if level_sample_rows is not None:
-        required_level_prefix = max(level_sample_rows)
-        if sample_limit is not None and required_level_prefix > sample_limit:
-            raise RuntimeError(
-                "RSRS per-level budget requires "
-                f"{required_level_prefix} rows but sampling.load_count={sample_limit}"
-            )
-        if required_level_prefix > available_sample_count:
-            raise RuntimeError(
-                "RSRS per-level budget requires "
-                f"{required_level_prefix} sample rows but the cache has "
-                f"{available_sample_count} committed rows"
-            )
-        loaded_sample_count = required_level_prefix
     planner_backend = str(native_options.get("planner_backend", "bempp")).lower()
     if planner_backend in {"tetraleaf", "tetra", "tetraleaf_octree"}:
         from bempp_rsrs import sample_plan
@@ -1948,6 +1910,16 @@ def run_rsrs(
             "type", "tolerance"
         )
     ).lower()
+    if sample_use == "level_budget" and rank_mode == "fixed":
+        selected_prefix = required_sample_count
+        if sample_limit is not None:
+            selected_prefix = min(selected_prefix, sample_limit)
+        if selected_prefix > available_sample_count:
+            raise RuntimeError(
+                f"RSRS requires {selected_prefix} sample rows but the cache has "
+                f"{available_sample_count} committed rows"
+            )
+        loaded_sample_count = selected_prefix
     if rank_mode == "fixed":
         preflight = "sufficient" if loaded_sample_count >= required_sample_count else "insufficient"
         print(
@@ -1962,7 +1934,7 @@ def run_rsrs(
             flush=True,
         )
     print(
-        f"[experiment] loading samples cache={cache.path} "
+        f"[experiment] selecting raw sample prefix cache={cache.path} "
         f"available={available_sample_count} selected={loaded_sample_count}",
         flush=True,
     )
@@ -1979,15 +1951,6 @@ def run_rsrs(
         raise RuntimeError(
             "the installed RSRS extension lacks HDF5 support; rebuild it with "
             "the hdf5-store feature or use execution.sample_handoff=sketches"
-        )
-    if (
-        sample_handoff_mode == "hdf5"
-        and loaded_sample_count != available_sample_count
-        and level_sample_rows is None
-    ):
-        raise ValueError(
-            "HDF5 handoff currently uses the complete committed cache; "
-            "create a truncated cache instead of sampling.load_count"
         )
     sketch_inputs = None
     if sample_handoff_mode in {"auto", "sketches"}:
@@ -2203,7 +2166,7 @@ def run_rsrs(
                             resume_current_path=resume_current_path,
                             resume_factor_snapshot=resume_factor_snapshot,
                             resume_next_level=resume_next_level,
-                            level_sample_rows=level_sample_rows,
+                            rows=loaded_sample_count,
                             checkpoint_retention=checkpoint_retention,
                         )
                     else:
@@ -2282,7 +2245,14 @@ def run_rsrs(
         output.mkdir(parents=True, exist_ok=True)
         (output / "rsrs_report.json").write_text(json.dumps(report, indent=2) + "\n")
         raise
-    factorization_seconds = time.perf_counter() - started
+    factorization_finished = time.perf_counter()
+    factorization_seconds = factorization_finished - started
+    print(
+        "[experiment] RSRS factorization complete "
+        f"total_seconds={factorization_seconds:.3f} "
+        f"factorization_only_seconds={factorization_only_seconds:.3f}",
+        flush=True,
+    )
     diagnostic_factors = _SingleBlasRsrsFactors(
         factors,
         dimension=session.dimension,
@@ -2302,17 +2272,37 @@ def run_rsrs(
             numba.set_num_threads(target_numba_threads)
         except ImportError:
             pass
+    assembly_accounting = dict(assembly_accounting or {})
+    early_target_seconds = assembly_accounting.get("target", {}).get("counted_seconds", 0.0)
+    if operator is None and target_operator_spec == reported_sampling_operator_spec:
+        operator = sampling_operator
+    if operator is None:
+        print("[experiment] assembling target operator for diagnostics after factorization", flush=True)
+        assembly_started = time.perf_counter()
+        operator = create_operator(target_operator_spec)
+        elapsed = time.perf_counter() - assembly_started
+        assembly_accounting["target"] = dict(seconds=elapsed, counted_seconds=elapsed,
+                                              unique_seconds=elapsed, constructed=True)
+    expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
+    if tuple(operator.shape) != expected_shape:
+        raise ValueError(
+            f"target operator shape {operator.shape} does not match sampled "
+            f"operator shape {expected_shape}"
+        )
+    target_points = getattr(operator, "points", None)
+    if target_points is not None:
+        target_points = np.asarray(target_points)
+        if target_points.shape != np.asarray(points).shape or not np.allclose(
+            target_points, points, rtol=1.0e-12, atol=1.0e-13
+        ):
+            raise ValueError(
+                "target and sampling operators do not use the same ordered geometry"
+            )
     print(
         "[experiment] target operator threading "
         f"openmp_threads={target_openmp_threads or 'inherited'} "
         f"numba_threads={target_numba_threads or 'inherited'} "
         f"rayon_threads={os.environ.get('RAYON_NUM_THREADS', 'inherited')}",
-        flush=True,
-    )
-    print(
-        "[experiment] RSRS factorization complete "
-        f"total_seconds={factorization_seconds:.3f} "
-        f"factorization_only_seconds={factorization_only_seconds:.3f}",
         flush=True,
     )
     gmres_configuration = dict(gmres_options or {})
@@ -2336,17 +2326,13 @@ def run_rsrs(
     # rows have been folded into the hierarchy), so retain the selected cache
     # prefix as the conservative compatibility value rather than exposing a
     # misleading zero to catalogue/plotting consumers.
-    native_active_samples = max(
-        int(native_rsrs_report.get("max_active_samples_used", 0)),
-        int(native_rsrs_report.get("maximum_sample_rows_used", 0)),
-    )
-    # Always publish the strongest available value.  This also repairs a
-    # present-but-zero field emitted by older/native compatibility layers.
+    selected_sample_count = loaded_sample_count
+    loaded_sample_count = int(native_rsrs_report.get("used_sample_rows", selected_sample_count))
     native_rsrs_report["active_samples"] = max(
         int(native_rsrs_report.get("active_samples", 0)),
-        native_active_samples,
-        loaded_sample_count,
-    )
+        int(native_rsrs_report.get("max_active_samples_used", 0)),
+        int(native_rsrs_report.get("maximum_sample_rows_used", 0)),
+    ) or loaded_sample_count
     native_rsrs_report.setdefault(
         "available_samples",
         native_rsrs_report.get("available_sample_rows", available_sample_count),
@@ -2368,10 +2354,11 @@ def run_rsrs(
         "dimension": int(session.dimension),
         "dtype": str(dtype),
         "sample_count": loaded_sample_count,
+        "selected_sample_count": selected_sample_count,
         "available_sample_count": available_sample_count,
         "sample_use": sample_use,
         "sampling_policy": sampling_policy,
-        "level_sample_rows": level_sample_rows,
+        "level_sample_rows": None,
         "configuration": native_options,
         "diagnostics_configuration": {
             "error_probes": error_probes,
@@ -2448,6 +2435,7 @@ def run_rsrs(
         max_iterations=int(gmres_options.pop("max_iterations", 500)),
         restart=gmres_options.pop("restart", None),
         rhs_count=int(gmres_options.pop("rhs_count", 1)),
+        rhs_source=str(gmres_options.pop("rhs_source", "operator")),
         seed=int(gmres_options.pop("seed", 1701)),
         log_every=int(gmres_options.pop("log_every", 1)),
     )
@@ -2501,6 +2489,16 @@ def run_rsrs(
         }
     )
     report["timings_seconds"]["gmres"] = gmres_seconds
+    if case_started is not None:
+        # This spans planning, sketch generation/extension, I/O and factorization.
+        # Target assembly is also required by unpreconditioned GMRES.
+        report["timings_seconds"]["preconditioner_setup"] = factorization_finished - case_started - early_target_seconds
+        comparison = gmres_solve_comparison(
+            gmres_result["solves"], int(gmres_configuration.get("rhs_count", 1)),
+            report["timings_seconds"]["preconditioner_setup"],
+        )
+        gmres_result["solve_comparison"] = comparison
+        print(f"[gmres][comparison] {json.dumps(comparison)}", flush=True)
     persist_report()
     print(
         f"[experiment] progressive report saved stage=gmres output={output}",
@@ -2577,6 +2575,7 @@ def run_rsrs(
 
 def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = None) -> RsrsRunResult | dict[str, Any]:
     """Execute one complete Python-owned experiment definition."""
+    case_started = time.perf_counter()
     definition = dict(case)
     environment = {
         str(key): str(value) for key, value in dict(definition.get("environment", {})).items()
@@ -2599,6 +2598,8 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
 
     operator_spec = dict(definition["operator"])
     sampling_operator_spec = dict(definition.get("sampling_operator", operator_spec))
+    if sampling_operator_spec != operator_spec:
+        operator_cache.release()
     output = Path(definition["output"])
     catalog_value = definition.get("catalog")
     catalog_path = Path(catalog_value) if catalog_value else default_catalog_path(output)
@@ -2642,6 +2643,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             max_iterations=int(gmres_options.get("max_iterations", 500)),
             restart=gmres_options.get("restart"),
             rhs_count=int(gmres_options.get("rhs_count", 1)),
+            rhs_source=str(gmres_options.get("rhs_source", "operator")),
             seed=int(gmres_options.get("seed", 1701)),
             log_every=int(gmres_options.get("log_every", 1)),
         )
@@ -2718,7 +2720,43 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     sampling_workspace = sampling.pop("workspace", None)
     load_count_value = sampling.pop("load_count", None)
     sample_limit = None if load_count_value is None else int(load_count_value)
+    if max_samples is not None:
+        sample_limit = max_samples if sample_limit is None else min(sample_limit, max_samples)
     cache_value = definition.get("sample_cache")
+    sampling_level = active_dofs = None
+    pending_path = output / "pending_sampling_request.json"
+    restored_extension = False
+    if save_samples and pending_path.is_file():
+        pending = json.loads(pending_path.read_text())
+        if pending["case_fingerprint"] != case_fingerprint:
+            raise ValueError(f"Pending sampling request belongs to a different case: {pending_path}")
+        target = int(pending["rows"])
+        sampling_level = pending["level"]
+        active_dofs = pending["active_dofs"]
+        restored_extension = pending["extension"]
+        print(f"[sampling] resuming saved request level={sampling_level} rows={target}", flush=True)
+    # A zero/omitted target on an empty planner cache requests native planning.
+    # Existing bundles proceed directly to factorization and grow on demand.
+    if (target == 0 and sampling.get("policy") == "planner_budget"
+            and (not cache_value or not (Path(cache_value) / "manifest.json").exists())
+            and (not cache_value or SampleCache(Path(cache_value)).legacy_directory is None)):
+        from bempp_rsrs import initial_sampling_request
+
+        print("[rsrs][plan] preparing sampling geometry", flush=True)
+
+        geometry_operator = create_operator(sampling_operator_spec)
+        points = np.asarray(geometry_operator.points, dtype=np.float64)
+        del geometry_operator
+        gc.collect()
+        native_options, _ = _native_rsrs_configuration(dict(definition.get("rsrs", {})))
+        print(f"[rsrs][plan] building tree active_dofs={len(points)}", flush=True)
+        levels, sampling_level, active_dofs, required = initial_sampling_request(points, native_options)
+        print(f"[rsrs][plan] levels={levels} level={sampling_level} "
+              f"active_dofs={active_dofs} requested_rows={required}", flush=True)
+        if required < 1:
+            raise ValueError("native planner returned an empty initial sample budget")
+        target = ((required + sampling_batch_size - 1) // sampling_batch_size) * sampling_batch_size
+        print(f"[sampling] initial native request={required} batch_aligned_rows={target}", flush=True)
     temporary_cache = None
     if target > 0 and not save_samples:
         temporary_cache = tempfile.TemporaryDirectory(prefix="rsrs-samples-")
@@ -2731,45 +2769,61 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
         cache_path = Path(cache_value)
     else:
         raise ValueError("sample_cache is required when no ephemeral samples are generated")
+
+    def fulfill_request(rows, level, dofs, *, extension):
+        if save_samples:
+            request = dict(case_fingerprint=case_fingerprint, rows=rows, level=level,
+                           active_dofs=dofs, extension=extension)
+            temporary = pending_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(request) + "\n")
+            temporary.replace(pending_path)
+        sampled = sample_operator(
+            ParallelSamplingConfig(
+                operator=sampling_operator_spec,
+                sample_count=rows,
+                level=level, active_dofs=dofs,
+                output=cache_path,
+                workers=sampling_workers,
+                batch_size=sampling_batch_size,
+                blas_threads=sampling_blas_threads,
+                openmp_threads=sampling_openmp_threads,
+                seed=sampling_seed,
+                test_distribution=sampling_test_distribution,
+                sparse_inverse_density=sampling_sparse_inverse_density,
+                generator_version=sampling_generator_version,
+                symmetry=sampling_symmetry,
+                validation=sampling_validation,
+                validation_workers=sampling_validation_workers,
+                validation_batch_size=sampling_validation_batch_size,
+                validation_tolerance=sampling_validation_tolerance,
+                store_test_matrices=store_test_matrices,
+                workspace=None if sampling_workspace is None else Path(sampling_workspace),
+                environment=environment,
+            )
+        )
+        if sampling_storage == "hdf5" and sampled is not None:
+            hdf5_path = export_hdf5_cache(sampled.cache, remove_arrays=False)
+            label = "refreshed canonical" if extension else "canonical sketch-only"
+            print(f"[sampling] {label} HDF5 cache={hdf5_path} rows={rows}", flush=True)
+        if save_samples:
+            pending_path.unlink(missing_ok=True)
+
     try:
         if target > 0:
             if max_samples is not None and target > max_samples:
-                raise ValueError(
-                    f"sampling.target={target} exceeds sampling.max_samples={max_samples}"
-                )
-            sampled = sample_operator(
-                ParallelSamplingConfig(
-                    operator=sampling_operator_spec,
-                    sample_count=target,
-                    output=cache_path,
-                    workers=sampling_workers,
-                    batch_size=sampling_batch_size,
-                    blas_threads=sampling_blas_threads,
-                    openmp_threads=sampling_openmp_threads,
-                    seed=sampling_seed,
-                    test_distribution=sampling_test_distribution,
-                    sparse_inverse_density=sampling_sparse_inverse_density,
-                    generator_version=sampling_generator_version,
-                    symmetry=sampling_symmetry,
-                    validation=sampling_validation,
-                    validation_workers=sampling_validation_workers,
-                    validation_batch_size=sampling_validation_batch_size,
-                    validation_tolerance=sampling_validation_tolerance,
-                    store_test_matrices=store_test_matrices,
-                    workspace=None if sampling_workspace is None else Path(sampling_workspace),
-                    environment=environment,
-                )
-            )
-            if sampling_storage == "hdf5" and sampled is not None:
-                hdf5_path = export_hdf5_cache(sampled.cache)
                 print(
-                    f"[sampling] canonical sketch-only HDF5 cache={hdf5_path} "
-                    "(tests regenerated from seeds by Rust)",
+                    f"[sampling] target_rows={target} capped_at={max_samples}",
                     flush=True,
                 )
+                target = max_samples
+            fulfill_request(target, sampling_level, active_dofs, extension=restored_extension)
         # Orchestration policies are consumed by the runner, not the sampler.
         auto_extend = bool(sampling.pop("auto_extend", False))
-        extension_limit = int(sampling.pop("max_extensions", 4))
+        extension_limit_value = sampling.pop("max_extensions", None)
+        extension_limit = (
+            None if max_samples is None or extension_limit_value is None
+            else int(extension_limit_value)
+        )
         sampling_policy = str(sampling.pop("policy", "fixed_then_extend")).lower()
         sample_use = str(sampling.pop("sample_use", "full_cache")).lower()
         if sampling_policy not in {"fixed_then_extend", "all_upfront", "planner_budget"}:
@@ -2778,21 +2832,20 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             raise ValueError(f"unknown sampling.sample_use: {sample_use}")
         if sampling_policy == "planner_budget":
             sample_use = "level_budget"
-        if max_samples is not None and sample_limit is None:
-            sample_limit = max_samples
         if sampling:
             raise ValueError(f"unknown sampling options: {sorted(sampling)}")
-        target_operator, target_assembly_seconds, target_constructed = operator_cache.get_timed(
-            operator_spec, create_operator
-        )
-        if sampling_operator_spec != operator_spec:
-            sampling_operator, sampling_assembly_seconds, sampling_constructed = operator_cache.get_timed(
-                sampling_operator_spec, create_operator
-            )
+        target_operator = None
+        assembly_accounting = {}
+        if sampling_operator_spec == operator_spec:
+            target_operator, elapsed, constructed = operator_cache.get_timed(operator_spec, create_operator)
+            assembly_accounting["target"] = dict(seconds=elapsed, counted_seconds=elapsed,
+                                                 unique_seconds=operator_cache.assembly_seconds(operator_spec),
+                                                 constructed=constructed)
         else:
-            sampling_operator = target_operator
-            sampling_assembly_seconds = 0.0
-            sampling_constructed = False
+            print("[experiment] factorizing cached sketches; target assembly deferred to diagnostics", flush=True)
+        # Sampling workers own their operators and account for assembly in sampling wall time.
+        assembly_accounting["sampling"] = dict(seconds=0.0, counted_seconds=0.0,
+                                               unique_seconds=0.0, constructed=False)
         sampling_report = None
         sampling_report_path = cache_path / "sampling_report.json"
         if sampling_report_path.is_file():
@@ -2800,27 +2853,18 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 sampling_report = json.loads(sampling_report_path.read_text())
             except (OSError, json.JSONDecodeError):
                 sampling_report = None
-        assembly_accounting = {
-            "target": {
-                "seconds": target_assembly_seconds,
-                "counted_seconds": target_assembly_seconds if target_constructed else 0.0,
-                "unique_seconds": operator_cache.assembly_seconds(operator_spec),
-                "constructed": target_constructed,
-            },
-            "sampling": {
-                "seconds": sampling_assembly_seconds,
-                "counted_seconds": sampling_assembly_seconds if sampling_constructed else 0.0,
-                "unique_seconds": operator_cache.assembly_seconds(sampling_operator_spec),
-                "constructed": sampling_constructed,
-            },
-        }
         # Tolerance-selected ranks may discover that the initial cache is too
         # short.  Extend the resumable Python cache and retry the native
         # factorization instead of stopping, when explicitly requested.
+        capped_run = False
+
         def execute_factorization() -> RsrsRunResult | dict[str, Any]:
+            rsrs_configuration = dict(definition.get("rsrs", {}))
+            if capped_run:
+                rsrs_configuration["fail_if_insufficient"] = False
             return run_rsrs(
                 cache_path,
-                definition.get("rsrs", {}),
+                rsrs_configuration,
                 output=output,
                 error_probes=error_probes,
                 error_seed=error_seed,
@@ -2836,9 +2880,9 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 catalog_path=catalog_path,
                 sample_limit=sample_limit,
                 operator=target_operator,
-                sampling_operator=sampling_operator,
                 assembly_accounting=assembly_accounting,
                 sampling_report=sampling_report,
+                case_started=case_started,
                 timing_options=timing_options,
                 sample_use=sample_use,
                 sampling_policy=sampling_policy,
@@ -2850,8 +2894,17 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 return execute_factorization()
             except RuntimeError as error:
                 message = str(error)
-                if not auto_extend or "sample" not in message.lower() or extensions >= extension_limit:
+                if (
+                    not auto_extend
+                    or "sample" not in message.lower()
+                    or (extension_limit is not None and extensions >= extension_limit)
+                ):
                     raise
+                # A retry needs the committed prefix, including any chunks
+                # published after an interrupted extension. A successful run
+                # already read its own manifest and needs no second cache read.
+                available_sample_count = int(SampleCache(cache_path).manifest["sample_count"])
+                loaded_sample_count = min(available_sample_count, sample_limit or available_sample_count)
                 request = _parse_sample_request(
                     message,
                     available=available_sample_count,
@@ -2860,52 +2913,51 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 additional = int(request.get("additional_rows", 0))
                 if additional <= 0:
                     raise
-                new_target = available_sample_count + additional
-                if max_samples is not None and new_target > max_samples:
-                    request["max_samples"] = max_samples
-                    request["available_after_cap"] = available_sample_count
+                requested_target = available_sample_count + additional
+                batch_target = (
+                    (requested_target + sampling_batch_size - 1)
+                    // sampling_batch_size
+                    * sampling_batch_size
+                )
+                new_target = batch_target
+                if max_samples is not None:
+                    new_target = min(batch_target, max_samples)
+                if new_target <= available_sample_count:
+                    capped_run = True
+                    loaded_sample_count = min(available_sample_count, max_samples or available_sample_count)
+                    sample_limit = loaded_sample_count
                     print(
-                        "[experiment] RSRS stopped: requested extension exceeds "
-                        f"sampling.max_samples={max_samples}",
+                        "[experiment] maximum sample count reached; retrying with "
+                        f"available_rows={loaded_sample_count} and reporting any budget shortfall",
                         flush=True,
                     )
-                    raise RuntimeError(json.dumps(request, sort_keys=True)) from error
+                    extensions += 1
+                    continue
+                error.__traceback__ = None
+                gc.collect()
                 print(
                     "[experiment] extending sample cache "
                     f"extension={extensions + 1}/{extension_limit} "
-                    f"old_rows={available_sample_count} new_rows={new_target}",
+                    f"old_rows={available_sample_count} "
+                    f"required_rows={requested_target} batch_aligned_rows={new_target}",
                     flush=True,
                 )
-                sample_operator(
-                    ParallelSamplingConfig(
-                        operator=sampling_operator_spec,
-                        sample_count=new_target,
-                        output=cache_path,
-                        workers=sampling_workers,
-                        batch_size=sampling_batch_size,
-                        blas_threads=sampling_blas_threads,
-                        openmp_threads=sampling_openmp_threads,
-                        seed=sampling_seed,
-                        test_distribution=sampling_test_distribution,
-                        sparse_inverse_density=sampling_sparse_inverse_density,
-                        generator_version=sampling_generator_version,
-                        symmetry=sampling_symmetry,
-                        validation="none",
-                        store_test_matrices=store_test_matrices,
-                        workspace=None if sampling_workspace is None else Path(sampling_workspace),
-                        environment=environment,
-                    )
-                )
-                available_sample_count = new_target
-                loaded_sample_count = new_target
+                fulfill_request(new_target, request.get("level"), request.get("active_dofs"), extension=True)
                 sample_limit = None
+                if max_samples is not None and new_target >= max_samples:
+                    sample_limit = max_samples
                 extensions += 1
     finally:
         if temporary_cache is not None:
             temporary_cache.cleanup()
 
 
-def run_bundle(cases: list[Mapping[str, Any]]) -> list[RsrsRunResult | dict[str, Any]]:
+def run_bundle(cases: list[Mapping[str, Any]], *, reports_only: bool = False) -> list[RsrsRunResult | dict[str, Any]]:
     """Run cases in one process, reusing identical physical operators."""
     cache = OperatorCache()
-    return [run_case(case, operator_cache=cache) for case in cases]
+    results = []
+    for case in cases:
+        result = run_case(case, operator_cache=cache)
+        results.append(result.report if reports_only and isinstance(result, RsrsRunResult) else result)
+        del result
+    return results

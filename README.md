@@ -55,9 +55,9 @@ optional `external/` tree is retained only for reproducible legacy fixtures;
 new cases do not import it.
 
 On a cluster, `scripts/setup_local.sh` can bootstrap a fresh checkout. By
-default it initializes the external submodules and clones RSRS at the
-the pinned modular-RSRS revision (`51fb858`) and so-kernels at `main` into the ignored `.deps/src/`
-directory when sibling checkouts are not present:
+default it initializes the external submodules and clones RSRS from the
+`perf/level-budget-workspaces` branch of modular RSRS (pinned at `8eab112`) and so-kernels at `main` into the
+ignored `.deps/src/` directory when sibling checkouts are not present:
 
 ```bash
 bash scripts/setup_local.sh --python python3.10
@@ -133,7 +133,15 @@ native RSRS, which regenerates test rows in Rust without a second dense copy.
 Full and legacy caches continue to use the original four-array hand-off.
 Select `"execution": {"sample_handoff": "arrays"}` to force the latter, or
 `"sketches"` to require seed regeneration, or `"hdf5"` to force the compact
-out-of-core working-cache path.
+out-of-core working-cache path. Build the RSRS Python extension with HDF5 support
+on the cluster using `BUILD_RSRS_HDF5=1 bash scripts/setup_local.sh`.
+
+With HDF5 and `sampling.sample_use="level_budget"`, each case activates
+cached sketch rows as its level budget grows. Additional rows replay the
+completed ID and LU updates in batch order. The mutable workspace discards
+eliminated DOF columns after each level. The immutable sketches can be reused
+across cases with different tolerances. The live console reports the selected
+raw row count, working prefix, and elapsed time for row activation.
 
 Native level checkpoints can be enabled with
 `execution.checkpoint_directory`. They are published atomically after each
@@ -158,6 +166,15 @@ physical operators, put them in an array (or `{ "cases": [...] }`) and run:
 ```bash
 rsrs-experiment run-bundle cases.json
 ```
+
+With saved samples, rerun the same bundle and output directory after an
+interruption. The runner persists each pending sampling request before it starts
+work, reuses matching completed batches, validates the assembled rows, and
+publishes the HDF5 cache before clearing the request. For runs with separate
+sampling and target operators, the runner builds the target after factorization
+for GMRES and error diagnostics. To keep one live console log across restarts,
+append the command output with `>>console.log 2>&1`.
+
 
 ## Tests
 

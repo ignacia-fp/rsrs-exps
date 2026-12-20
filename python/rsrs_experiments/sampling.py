@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import gc
 import json
 import hashlib
 import multiprocessing as mp
@@ -23,6 +24,8 @@ from .cache import (
     TEST_GENERATOR_VERSION,
     SampleCache,
     assemble_cache,
+    read_cache_rows,
+    write_cache_json,
     test_rows,
 )
 
@@ -55,6 +58,9 @@ class ParallelSamplingConfig:
     workspace: Path | None = None
     cleanup_workspace: bool = True
     environment: Mapping[str, str] = field(default_factory=dict)
+
+    level: int | None = None
+    active_dofs: int | None = None
 
     def __post_init__(self) -> None:
         if self.sample_count < 1 or self.workers < 1 or self.batch_size < 1:
@@ -249,11 +255,6 @@ def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         "blas_threads": _WORKER_BLAS_THREADS,
         "openmp_threads": _WORKER_OPENMP_THREADS,
     }
-    print(
-        f"[sampling-worker] pid={os.getpid()} rows={row_start}:{row_stop} "
-        f"elapsed={result['elapsed_seconds']:.3f}s",
-        flush=True,
-    )
     return result
 
 
@@ -264,7 +265,7 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
     arrays = Path(task["cache"]) / "arrays"
     y_test_path = arrays / "y_test.npy"
     y_test = (
-        np.asarray(np.load(y_test_path, mmap_mode="r")[row_start:row_stop])
+        np.asarray(read_cache_rows(y_test_path, row_start, row_stop))
         if y_test_path.is_file()
         else test_rows(
             int(task["dimension"]), row_start, row_stop, int(task["seed"]), 0,
@@ -273,7 +274,7 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
             int(task["generator_version"]),
         )
     )
-    y_sketch = np.asarray(np.load(arrays / "y_sketch.npy", mmap_mode="r")[row_start:row_stop])
+    y_sketch = np.asarray(read_cache_rows(arrays / "y_sketch.npy", row_start, row_stop))
     actual_y = _apply(operator, y_test.T).T
     y_row_errors = np.linalg.norm(actual_y - y_sketch, axis=1) / np.maximum(
         np.linalg.norm(y_sketch, axis=1), np.finfo(float).tiny
@@ -283,7 +284,7 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
     z_sketch_path = arrays / "z_sketch.npy"
     if z_test_path.exists() or z_sketch_path.exists():
         z_test = (
-            np.asarray(np.load(z_test_path, mmap_mode="r")[row_start:row_stop])
+            np.asarray(read_cache_rows(z_test_path, row_start, row_stop))
             if z_test_path.is_file()
             else test_rows(
                 int(task["dimension"]), row_start, row_stop, int(task["seed"]), 1,
@@ -293,7 +294,7 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
             )
         )
         z_sketch = np.asarray(
-            np.load(arrays / "z_sketch.npy", mmap_mode="r")[row_start:row_stop]
+            read_cache_rows(arrays / "z_sketch.npy", row_start, row_stop)
         )
         actual_z = _apply(_transpose(operator), z_test.T).T
         z_row_errors = np.linalg.norm(actual_z - z_sketch, axis=1) / np.maximum(
@@ -311,12 +312,70 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
         "blas_threads": _WORKER_BLAS_THREADS,
         "openmp_threads": _WORKER_OPENMP_THREADS,
     }
-    print(
-        f"[validation-worker] pid={os.getpid()} rows={result['row_start']}:"
-        f"{result['row_stop']} max_error={result['max_error']:.3e}",
-        flush=True,
-    )
     return result
+
+
+def _run_inprocess_batches(
+    function: Any,
+    tasks: list[Mapping[str, Any]],
+    *,
+    operator_spec: Mapping[str, Any],
+    root: Path,
+    environment: Mapping[str, str],
+    blas_threads: int,
+    openmp_threads: int,
+    on_result=None,
+) -> list[dict[str, Any]]:
+    """Run one-worker jobs without duplicating the large operator in a child.
+
+    Sampling a large FMM can already approach the host's memory limit. Spawning
+    a second Python process for the operator while retaining the RSRS parent
+    needlessly duplicates interpreter and library memory, so the serial case
+    reuses the current process and restores its temporary execution state.
+    """
+
+    global _OPERATOR, _WORKER_DIRECTORY, _WARMED_Y, _WARMED_Z
+    cwd = Path.cwd()
+    old_tempdir = tempfile.tempdir
+    old_globals = (_OPERATOR, _WORKER_DIRECTORY, _WARMED_Y, _WARMED_Z)
+    changed_names = {
+        *environment.keys(),
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_CACHE_HOME",
+        "NUMBA_CACHE_DIR",
+    }
+    old_environment = {name: os.environ.get(name) for name in changed_names}
+    try:
+        _worker_init(
+            operator_spec,
+            str(root),
+            environment,
+            blas_threads,
+            openmp_threads,
+        )
+        results = []
+        for task in tasks:
+            result = function(task)
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
+        return results
+    finally:
+        os.chdir(cwd)
+        tempfile.tempdir = old_tempdir
+        for name, value in old_environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        _OPERATOR, _WORKER_DIRECTORY, _WARMED_Y, _WARMED_Z = old_globals
+        gc.collect()  # Some operators and their transpose views reference each other.
 
 
 def _ranges(total: int, batch_size: int) -> list[tuple[int, int]]:
@@ -355,8 +414,14 @@ def _existing_result(
 
 
 def _selected_validation(
-    total: int, batch_size: int, mode: ValidationMode
+    total: int, batch_size: int, mode: ValidationMode,
+    fresh_ranges: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
+    # Validate one complete fresh batch after the sampling event has finished.
+    # This keeps extensions cheap and never spends validation work rechecking
+    # old immutable cache rows.
+    if mode == "sampled" and fresh_ranges:
+        return [fresh_ranges[-1]]
     ranges = _ranges(total, batch_size)
     if mode == "all" or len(ranges) <= 3:
         return ranges
@@ -366,6 +431,9 @@ def _selected_validation(
 
 def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     total_started = time.perf_counter()
+    level_info = ""
+    if config.level is not None:
+        level_info = f" level={config.level} active_dofs={config.active_dofs}"
     output = Path(config.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     workspace = (
@@ -440,40 +508,66 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
             )
 
     started = time.perf_counter()
-    total_batches = len(tasks) + len(completed)
+    resumed_rows = sum(item["count"] for item in completed)
+    rows_to_generate = effective_sample_count - resumed_rows
     print(
-        f"[sampling] target_rows={effective_sample_count} batch_size={config.batch_size} "
-        f"workers={min(config.workers, max(len(tasks), 1))} "
-        f"new_batches={len(tasks)} resumed_batches={len(completed)}",
+        f"\n[sampling]{level_info} target_rows={effective_sample_count} "
+        f"cached_rows={resumed_rows} rows_to_generate={rows_to_generate} action={'generate' if tasks else 'reuse'}\n"
+        f"  Batches   new={len(tasks)}  reused={len(completed)}  batch_size={config.batch_size}\n"
+        f"  Workers   count={min(config.workers, len(tasks))}  BLAS={config.blas_threads}  "
+        f"OpenMP={config.openmp_threads}  warmup={config.warmup}",
         flush=True,
     )
     if tasks:
-        context = mp.get_context("spawn")
-        with cf.ProcessPoolExecutor(
-            max_workers=min(config.workers, len(tasks)),
-            mp_context=context,
-            initializer=_worker_init,
-            initargs=(dict(config.operator), str(workers_root / "sampling"), dict(config.environment), config.blas_threads, config.openmp_threads),
-        ) as executor:
-            futures = {executor.submit(_sample_batch, task): task for task in tasks}
-            for future in cf.as_completed(futures):
-                completed.append(future.result())
-                elapsed = time.perf_counter() - started
-                generated = sum(
-                    item["count"] for item in completed if not item.get("resumed", False)
-                )
-                remaining = sum(
-                    task["row_stop"] - task["row_start"]
-                    for pending, task in futures.items()
-                    if not pending.done()
-                )
-                rate = generated / elapsed if elapsed > 0.0 else 0.0
-                eta = remaining / rate if rate > 0.0 else 0.0
-                print(
-                    f"[sampling] completed_batches={len(completed)}/{total_batches} "
-                    f"generated_rows={generated} elapsed={elapsed:.1f}s eta={eta:.1f}s",
-                    flush=True,
-                )
+        worker_count = min(config.workers, len(tasks))
+        generated_rows = 0
+        finished_batches = 0
+
+        def report_batch(result):
+            nonlocal generated_rows, finished_batches
+            finished_batches += 1
+            generated_rows += result["count"]
+            done = resumed_rows + generated_rows
+            elapsed = time.perf_counter() - started
+            eta = elapsed * (effective_sample_count - done) / generated_rows
+            transpose_time = (
+                f"  transpose={result['z_apply_seconds']:.3f}s" if result["has_z"] else ""
+            )
+            print(
+                f"\n[sampling]{level_info} samples={done}/{effective_sample_count} "
+                f"elapsed={elapsed:.1f}s eta={eta:.1f}s\n"
+                f"  New batches completed={finished_batches}/{len(tasks)}  "
+                f"rows=[{result['row_start']},{result['row_stop']})  pid={result['worker_pid']}\n"
+                f"  Operator  forward={result['y_apply_seconds']:.3f}s{transpose_time}  "
+                f"batch_elapsed={result['elapsed_seconds']:.3f}s", flush=True,
+            )
+
+        if worker_count == 1:
+            print(f"[sampling]{level_info} constructing sampling operator", flush=True)
+            inprocess_results = _run_inprocess_batches(
+                _sample_batch,
+                tasks,
+                on_result=report_batch,
+                operator_spec=dict(config.operator),
+                root=workers_root / "sampling",
+                environment=dict(config.environment),
+                blas_threads=config.blas_threads,
+                openmp_threads=config.openmp_threads,
+            )
+            completed.extend(inprocess_results)
+        else:
+            context = mp.get_context("spawn")
+            with cf.ProcessPoolExecutor(
+                max_workers=worker_count,
+                mp_context=context,
+                initializer=_worker_init,
+                initargs=(dict(config.operator), str(workers_root / "sampling"), dict(config.environment), config.blas_threads, config.openmp_threads),
+            ) as executor:
+                futures = {executor.submit(_sample_batch, task): task for task in tasks}
+                for future in cf.as_completed(futures):
+                    result = future.result()
+                    completed.append(result)
+                    report_batch(result)
     sampling_seconds = time.perf_counter() - started
     completed.sort(key=lambda item: item["row_start"])
     print("[sampling] assembling row-ordered sample arrays", flush=True)
@@ -489,7 +583,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     )
     consolidation_seconds = time.perf_counter() - consolidation_started
     print(
-        f"[sampling] assembled rows={effective_sample_count} elapsed={sampling_seconds:.1f}s",
+        f"[sampling]{level_info} assembled rows={effective_sample_count} elapsed={sampling_seconds:.1f}s",
         flush=True,
     )
 
@@ -497,55 +591,113 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
     validation_seconds = 0.0
     if config.validation != "none":
         validation_batch_size = config.validation_batch_size or config.batch_size
-        selected = _selected_validation(
-            effective_sample_count, validation_batch_size, config.validation
-        )
-        validation_workers = config.validation_workers or config.workers
-        validation_tasks = [
-            {
-                "row_start": row_start,
-                "row_stop": row_stop,
-                "cache": str(output),
-                "seed": config.seed,
-                "test_distribution": config.test_distribution,
-                "sparse_inverse_density": config.sparse_inverse_density,
-                "generator_version": config.generator_version,
-                "dimension": completed[0]["dimension"],
-                "dtype": completed[0]["dtype"],
-            }
-            for row_start, row_stop in selected
-        ]
-        validation_started = time.perf_counter()
-        print(
-            f"[validation] mode={config.validation} batches={len(validation_tasks)} "
-            f"workers={min(validation_workers, len(validation_tasks))}",
-            flush=True,
-        )
-        context = mp.get_context("spawn")
-        with cf.ProcessPoolExecutor(
-            max_workers=min(validation_workers, len(validation_tasks)),
-            mp_context=context,
-            initializer=_worker_init,
-            initargs=(
-                dict(config.operator),
-                str(workers_root / "validation"),
-                dict(config.environment),
-                config.blas_threads,
-                config.openmp_threads,
-            ),
-        ) as executor:
-            validation_results = list(executor.map(_validate_batch, validation_tasks))
-        validation_seconds = time.perf_counter() - validation_started
-        worst = max(item["max_error"] for item in validation_results)
-        print(
-            f"[validation] complete worst_error={worst:.3e} "
-            f"elapsed={validation_seconds:.1f}s",
-            flush=True,
-        )
-        if worst > config.validation_tolerance:
-            raise RuntimeError(
-                f"sample validation failed: {worst:.3e} > {config.validation_tolerance:.3e}"
+        # A checkpoint resume often revisits a cache whose complete sample
+        # set was already verified. Reuse that result only when no new chunk
+        # was generated and the sample/validation settings match exactly.
+        cached_validation = None
+        previous_report_path = output / "sampling_report.json"
+        if not tasks and previous_report_path.is_file():
+            try:
+                previous_report = json.loads(previous_report_path.read_text())
+                previous_configuration = previous_report.get("configuration", {})
+                matching = (
+                    previous_report.get("status") == "complete"
+                    and int(previous_report.get("effective_sample_count", -1))
+                    == effective_sample_count
+                    and previous_report.get("operator") == dict(config.operator)
+                    and previous_configuration.get("seed") == config.seed
+                    and previous_configuration.get("test_distribution")
+                    == config.test_distribution
+                    and previous_configuration.get("sparse_inverse_density")
+                    == config.sparse_inverse_density
+                    and previous_configuration.get("generator_version")
+                    == config.generator_version
+                    and previous_configuration.get("symmetry") == config.symmetry
+                    and previous_configuration.get("validation") == config.validation
+                    and previous_configuration.get("validation_batch_size")
+                    == validation_batch_size
+                    and previous_configuration.get("validation_tolerance")
+                    == config.validation_tolerance
+                )
+                results = previous_report.get("validation_results", [])
+                worst_error = max(
+                    (float(item.get("max_error", float("inf"))) for item in results),
+                    default=float("inf"),
+                )
+                if matching and results and worst_error <= config.validation_tolerance:
+                    cached_validation = results
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                cached_validation = None
+
+        if cached_validation is not None:
+            validation_results = cached_validation
+            print(
+                f"[validation]{level_info} reused verified cache rows={effective_sample_count} "
+                f"batches={len(validation_results)}",
+                flush=True,
             )
+        else:
+            validation_started = time.perf_counter()
+            selected = _selected_validation(
+                effective_sample_count, validation_batch_size, config.validation,
+                [(item["row_start"], item["row_stop"]) for item in completed
+                 if not item.get("resumed", False)],
+            )
+            validation_workers = config.validation_workers or config.workers
+            validation_tasks = [
+                {
+                    "row_start": row_start,
+                    "row_stop": row_stop,
+                    "cache": str(output),
+                    "seed": config.seed,
+                    "test_distribution": config.test_distribution,
+                    "sparse_inverse_density": config.sparse_inverse_density,
+                    "generator_version": config.generator_version,
+                    "dimension": completed[0]["dimension"],
+                    "dtype": completed[0]["dtype"],
+                }
+                for row_start, row_stop in selected
+            ]
+            validation_started = time.perf_counter()
+            print(
+                f"[validation]{level_info} mode={config.validation} batches={len(validation_tasks)} "
+                f"workers={min(validation_workers, len(validation_tasks))}",
+                flush=True,
+            )
+            if validation_tasks:
+                validation_worker_count = min(validation_workers, len(validation_tasks))
+                if validation_worker_count == 1:
+                    validation_results = _run_inprocess_batches(
+                        _validate_batch, validation_tasks,
+                        operator_spec=dict(config.operator),
+                        root=workers_root / "validation",
+                        environment=dict(config.environment),
+                        blas_threads=config.blas_threads,
+                        openmp_threads=config.openmp_threads,
+                    )
+                else:
+                    context = mp.get_context("spawn")
+                    with cf.ProcessPoolExecutor(
+                        max_workers=validation_worker_count,
+                        mp_context=context,
+                        initializer=_worker_init,
+                        initargs=(dict(config.operator), str(workers_root / "validation"),
+                                  dict(config.environment), config.blas_threads,
+                                  config.openmp_threads),
+                    ) as executor:
+                        validation_results = list(executor.map(_validate_batch, validation_tasks))
+                validation_seconds = time.perf_counter() - validation_started
+                worst = max((item["max_error"] for item in validation_results), default=0.0)
+                print(
+                    f"[validation]{level_info} complete checked_batches={len(validation_results)} "
+                    f"worst_error={worst:.3e} tolerance={config.validation_tolerance:.3e} "
+                    f"elapsed={validation_seconds:.1f}s",
+                    flush=True,
+                )
+                if worst > config.validation_tolerance:
+                    raise RuntimeError(
+                        f"sample validation failed: {worst:.3e} > {config.validation_tolerance:.3e}"
+                    )
 
     first = completed[0]
     worker_profiles = {}
@@ -599,39 +751,33 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
         "validation_results": validation_results,
         "sampling_profile": profile,
     }
-    (output / "manifest.json").write_text(
-        json.dumps(
-            {
-                "sample_count": effective_sample_count,
-                "dimension": first["dimension"],
-                "dtype": first["dtype"],
-                "has_z": first["has_z"],
-                "operator": dict(config.operator),
-                "seed": config.seed,
-                "batch_size": config.batch_size,
-                "fingerprint": fingerprint,
-                "test_storage": "dense" if config.store_test_matrices else "regenerate",
-                "stored_families": (
-                    list(FAMILIES if first["has_z"] else FAMILIES[:2])
-                    if config.store_test_matrices
-                    else ["y_sketch", "z_sketch"] if first["has_z"] else ["y_sketch"]
-                ),
-                "test_generator": {
-                    "type": "rsrs_counter_based",
-                    "version": config.generator_version,
-                    "seed": config.seed,
-                    "families": {"y_test": 0, "z_test": 1},
-                    "distribution": config.test_distribution,
-                    "sparse_inverse_density": config.sparse_inverse_density,
-                    "complex_convention": "circular_unit_variance",
-                },
-                "points_file": "points.npy" if (output / "points.npy").is_file() else None,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    (output / "sampling_report.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+    write_cache_json(output / "manifest.json", {
+        "sample_count": effective_sample_count,
+        "dimension": first["dimension"],
+        "dtype": first["dtype"],
+        "has_z": first["has_z"],
+        "operator": dict(config.operator),
+        "seed": config.seed,
+        "batch_size": config.batch_size,
+        "fingerprint": fingerprint,
+        "test_storage": "dense" if config.store_test_matrices else "regenerate",
+        "stored_families": (
+            list(FAMILIES if first["has_z"] else FAMILIES[:2])
+            if config.store_test_matrices
+            else ["y_sketch", "z_sketch"] if first["has_z"] else ["y_sketch"]
+        ),
+        "test_generator": {
+            "type": "rsrs_counter_based",
+            "version": config.generator_version,
+            "seed": config.seed,
+            "families": {"y_test": 0, "z_test": 1},
+            "distribution": config.test_distribution,
+            "sparse_inverse_density": config.sparse_inverse_density,
+            "complex_convention": "circular_unit_variance",
+        },
+        "points_file": "points.npy" if (output / "points.npy").is_file() else None,
+    })
+    write_cache_json(output / "sampling_report.json", report)
     if config.cleanup_workspace and workspace != output:
         shutil.rmtree(chunks, ignore_errors=True)
         shutil.rmtree(workers_root, ignore_errors=True)

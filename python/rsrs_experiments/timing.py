@@ -30,6 +30,27 @@ def _mean_seconds(records: Any) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def gmres_solve_comparison(solves, rhs_count, setup_seconds):
+    """Compare matched solves using measured incremental case setup and GMRES-only times."""
+    totals, converged = {}, {}
+    expected = set(range(rhs_count))
+    for variant in ("unpreconditioned", "preconditioned"):
+        rows = solves.get(variant, [])
+        complete = len(rows) == rhs_count and {row["rhs"] for row in rows} == expected
+        totals[variant] = (
+            sum(row["solve_seconds"] for row in rows)
+            if complete and all("solve_seconds" in row for row in rows) else None
+        )
+        converged[variant] = sum(row.get("info") == 0 for row in rows)
+    count = None
+    if rhs_count and all(n == rhs_count for n in converged.values()) and None not in totals.values():
+        saving = (totals["unpreconditioned"] - totals["preconditioned"]) / rhs_count
+        if saving > 0.0:
+            count = math.ceil(setup_seconds / saving)
+    return {"rhs_count": rhs_count, "converged": converged, "solve_seconds_total": totals,
+            "incremental_setup_seconds": setup_seconds, "break_even_rhs": count}
+
+
 def _directory_size(path: Any) -> int:
     """Return a best-effort byte size for a checkpoint/workspace path."""
     if not path:
@@ -287,7 +308,9 @@ def build_timing_report(
             "direct_rsrs_inverse": direct,
         },
         "break_even_rhs": {
-            "preconditioned_gmres": rhs_break_even(precond),
+            "preconditioned_gmres": report.get("gmres", {}).get("solve_comparison", {}).get(
+                "break_even_rhs", rhs_break_even(precond)
+            ),
             "direct_rsrs_inverse": rhs_break_even(direct),
         },
         "native_statistics": statistics,

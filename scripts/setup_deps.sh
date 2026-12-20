@@ -14,10 +14,9 @@ RSRS_ROOT="${RSRS_ROOT:-$WORKSPACE/../rsrs}"
 SO_KERNELS_ROOT="${SO_KERNELS_ROOT:-$WORKSPACE/../so-kernels}"
 AUTO_FETCH_REPOS="${AUTO_FETCH_REPOS:-1}"
 RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
-# Pin the Python extension to the exact modular-RSRS commit used by the
-# current local checkout.  Users can override this explicitly when testing a
-# different revision.
-RSRS_REPO_REF="${RSRS_REPO_REF:-14d26277ddc63821bff1ef163bdf1738782c67e1}"
+# Pin the Python extension to the tested level-budget workspace revision.
+# Users can override this explicitly when testing a different revision.
+RSRS_REPO_REF="${RSRS_REPO_REF:-8eab11243ebca78f59a807dbc0202e12b5e1212b}"
 SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
 SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"

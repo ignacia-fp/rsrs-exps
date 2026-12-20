@@ -575,7 +575,8 @@ def render_script(
             case["output"] = str(Path(case["output"]) / stamp)
         gmres = case["diagnostics"]["gmres"]
         identity = json.dumps(
-            [case["operator"], gmres["tolerance"], gmres["rhs_count"], gmres["seed"]],
+            [case["operator"], gmres["tolerance"], gmres["rhs_count"], gmres["seed"],
+             gmres.get("rhs_source", "operator"), gmres.get("restart"), gmres.get("max_iterations")],
             sort_keys=True,
         )
         if share_baseline and gmres["mode"] == "both":
