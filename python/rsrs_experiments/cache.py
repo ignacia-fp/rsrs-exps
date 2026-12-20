@@ -347,6 +347,7 @@ class SampleCache:
         *,
         mmap_mode: str | None = "r",
         max_rows: int | None = None,
+        sketches_only: bool = False,
     ) -> dict[str, np.ndarray]:
         manifest = self.manifest
         sample_count = int(manifest["sample_count"])
@@ -354,14 +355,15 @@ class SampleCache:
             if max_rows < 1:
                 raise ValueError("max_rows must be positive")
             sample_count = min(sample_count, int(max_rows))
+        names = FAMILIES if manifest["has_z"] else FAMILIES[:2]
+        if sketches_only:
+            names = tuple(name for name in names if name.endswith("_sketch"))
         if manifest.get("format") == "legacy_multipart_hdf5":
             legacy = Path(manifest["legacy_directory"])
-            names = FAMILIES if manifest["has_z"] else FAMILIES[:2]
             return {
                 name: _load_legacy_family(legacy, name, max_rows=sample_count)
                 for name in names
             }
-        names = FAMILIES if manifest["has_z"] else FAMILIES[:2]
         arrays_dir = self.path / "arrays"
         stored = set(manifest.get("stored_families", names))
         values = {
@@ -369,6 +371,16 @@ class SampleCache:
             for name in names
             if name in stored and (arrays_dir / f"{name}.npy").is_file()
         }
+        missing_sketches = [name for name in names if name.endswith("_sketch") and name not in values]
+        if missing_sketches and self.hdf5_path is not None:
+            import h5py
+            with h5py.File(self.hdf5_path, "r") as handle:
+                for name in missing_sketches:
+                    group = handle["sketches/" + name.split("_")[0]]
+                    sketch = group["real"][:sample_count].astype(np.dtype(manifest["dtype"]), copy=False)
+                    if "imag" in group:
+                        sketch.imag = group["imag"][:sample_count]
+                    values[name] = sketch
         missing_tests = [name for name in names if name.endswith("_test") and name not in values]
         if missing_tests:
             generator = manifest.get("test_generator")
@@ -447,7 +459,7 @@ class SampleCache:
         required = {"y_sketch"} | ({"z_sketch"} if manifest.get("has_z") else set())
         if not required.issubset(stored):
             raise ValueError("cache does not store the complete sketch-only family")
-        values = self.arrays(max_rows=max_rows)
+        values = self.arrays(max_rows=max_rows, sketches_only=True)
         return {
             "y_sketch": values["y_sketch"],
             "z_sketch": values.get("z_sketch"),

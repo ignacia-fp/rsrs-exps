@@ -103,6 +103,7 @@ CATALOGS: dict[str, dict[int, Choice]] = {
 
 
 DEFAULTS: dict[str, Any] = {
+    "resume": False,
     # These values are applied before Python starts, so BLAS and OpenMP-backed
     # kernels see them during library initialisation. ``None`` preserves the
     # surrounding shell or scheduler setting.
@@ -474,6 +475,7 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
         "schema_version": 1,
         "name": name,
         "geometry_class": geometry_class,
+        "resume": case["resume"],
         "operator": operator_spec,
         "sampling_operator": sampling_operator_spec,
         "sample_cache": case["sample_cache"],

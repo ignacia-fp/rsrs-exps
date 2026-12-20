@@ -742,14 +742,57 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
     print(f"[report] combined={output / 'rsrs_report.json'}", flush=True)
 
 
-def _write_case_definition(output: Path, definition: Mapping[str, Any]) -> str:
+_MEMORY_OPTIONS = {
+    "workspace_memory_bytes", "workspace_block_columns", "adaptive_workspace",
+    "snapshot_tile_columns", "maximum_batch_workspace_bytes", "maximum_batch_workspace_gib",
+    "maximum_batch_workspace_fraction", "tile_scheduling_policy", "reuse_worker_workspaces",
+}
+
+
+def _without_workspace_settings(definition):
+    """Remove only storage and scheduling options, including native schema spellings."""
+    from copy import deepcopy
+    scientific = deepcopy(definition)
+    execution = scientific.get("execution", {})
+    for key in ("working_directory", "sample_handoff", "checkpoint_retention", "checkpoint_resume",
+                "workspace_memory_bytes", "workspace_block_columns"):
+        execution.pop(key, None)
+    rsrs = scientific.get("rsrs", {})
+    for section in (rsrs, rsrs.get("sampling", {}), rsrs.get("tree", {})):
+        for key in _MEMORY_OPTIONS:
+            section.pop(key, None)
+    # Empty optional sections are equivalent to omitted sections.
+    for key in ("execution", "rsrs"):
+        if not scientific.get(key):
+            scientific.pop(key, None)
+    return scientific
+
+
+def _write_case_definition(output: Path, definition: Mapping[str, Any], *, resume=False) -> str:
     """Freeze the resolved runnable case and prevent mixed-result directories."""
 
     serialized = json.dumps(definition, indent=2, sort_keys=True) + "\n"
     fingerprint = hashlib.sha256(serialized.encode()).hexdigest()
     output.mkdir(parents=True, exist_ok=True)
     destination = output / "case_definition.json"
+    saved_hash = output / "case_fingerprint.sha256"
+    if resume and destination.is_file() and saved_hash.is_file():
+        if saved_hash.read_text().split()[:1] != [_file_digest(destination)]:
+            raise ValueError(f"stored case definition checksum mismatch: {destination}")
     if destination.is_file() and destination.read_text() != serialized:
+        original = destination.read_text()
+        if resume and _without_workspace_settings(json.loads(original)) == _without_workspace_settings(definition):
+            # All existing artifacts carry the original fingerprint. Keep the
+            # frozen definition and record the performance settings of this attempt.
+            fingerprint = hashlib.sha256(original.encode()).hexdigest()
+            override = output / "resume_settings.json"
+            temporary = override.with_suffix(".tmp")
+            temporary.write_text(json.dumps(dict(case_fingerprint=fingerprint,
+                requested_utc=datetime.now(timezone.utc).isoformat(), execution=definition.get("execution", {}),
+                rsrs=definition.get("rsrs", {})), indent=2) + "\n")
+            temporary.replace(override)
+            print(f"[resume] compatible workspace changes recorded in {override}", flush=True)
+            return fingerprint
         raise ValueError(
             f"result directory {output} already belongs to a different case; "
             "choose a new output directory to avoid mixing experiments"
@@ -798,6 +841,37 @@ def _right_hand_sides(operator: Any, *, count: int, seed: int, source: str = "op
     return values
 
 
+class _StageFiles:
+    """Atomically publish a small record and any arrays as one checksummed ZIP."""
+    def __init__(self, output, fingerprint, resume):
+        self.directory = output / "stages"
+        self.fingerprint = fingerprint
+        self.resume = resume
+
+    def load(self, name):
+        path = self.directory / (name + ".npz")
+        if self.resume and path.is_file():
+            import zipfile
+            try:
+                with np.load(path, allow_pickle=False) as archive:
+                    meta = json.loads(str(archive["metadata"]))
+                    if meta["fingerprint"] == self.fingerprint and meta["name"] == name:
+                        arrays = {k: archive[k] for k in archive.files if k != "metadata"}
+                        return meta["record"], arrays
+            except (EOFError, OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+                print(f"[resume] unreadable {path}: {error}; recomputing", flush=True)
+        return None
+
+    def save(self, name, record, **arrays):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / (name + ".npz")
+        temporary = path.with_suffix(".tmp")
+        metadata = json.dumps(dict(fingerprint=self.fingerprint, name=name, record=record))
+        with temporary.open("wb") as handle:
+            np.savez(handle, metadata=metadata, **arrays)
+        temporary.replace(path)
+
+
 def _gmres_report(
     operator: Any,
     factors: Any | None,
@@ -810,6 +884,7 @@ def _gmres_report(
     seed: int,
     log_every: int = 1,
     rhs_source: str = "operator",
+    stages=None,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     if mode == "none":
         return {"mode": mode, "solves": {}}, {}
@@ -837,8 +912,27 @@ def _gmres_report(
     for name, _ in variants:
         solution_arrays[name] = np.empty_like(rhs)
     direct = []
+    def restore(name, column, records):
+        item = stages.load(f"gmres-{name}-{column}") if stages else None
+        if item is None:
+            return False
+        record, arrays = item
+        if (record.get("rhs") != column or not np.array_equal(arrays["rhs"], rhs[:, column])
+                or arrays["solution"].shape != rhs[:, column].shape
+                or not np.isfinite(arrays["solution"]).all()):
+            return False
+        solution_arrays[name][:, column] = arrays["solution"]
+        records.append(record)
+        print(f"[resume] reused GMRES {name} rhs={column+1}/{rhs_count}", flush=True)
+        return True
+
+    def commit(name, column, record):
+        if stages:
+            stages.save(f"gmres-{name}-{column}", record, rhs=rhs[:, column],
+                        solution=solution_arrays[name][:, column])
+
     for column in range(rhs_count):
-        if factors is not None:
+        if factors is not None and not restore("direct_rsrs_inverse", column, direct):
             print(
                 f"[gmres][direct-rsrs] rhs={column + 1}/{rhs_count} applying inverse",
                 flush=True,
@@ -866,7 +960,10 @@ def _gmres_report(
                 flush=True,
             )
 
+            commit("direct_rsrs_inverse", column, direct[-1])
         for name, preconditioner in variants:
+            if restore(name, column, report["solves"][name]):
+                continue
             history: list[float] = []
             print(
                 f"[gmres][{name}] rhs={column + 1}/{rhs_count} starting "
@@ -924,6 +1021,7 @@ def _gmres_report(
                 f"seconds={report['solves'][name][-1]['seconds']:.3f}",
                 flush=True,
             )
+            commit(name, column, report["solves"][name][-1])
     if factors is not None:
         report["direct_rsrs_inverse"] = direct
         report["rel_err_approx_inv"] = [
@@ -957,13 +1055,13 @@ def _write_solutions_h5(
         handle.attrs["schema_version"] = 1
         for key, value in metadata.items():
             handle.attrs[str(key)] = json.dumps(value)
-        handle.create_dataset("rhs", data=np.asarray(arrays["rhs"]), chunks=True)
+        handle.create_dataset("rhs", data=np.asarray(arrays["rhs"]), chunks=True, fletcher32=True)
         datasets["rhs"] = "/rhs"
         group = handle.create_group("solutions")
         for name, values in arrays.items():
             if name == "rhs":
                 continue
-            group.create_dataset(name, data=np.asarray(values), chunks=True)
+            group.create_dataset(name, data=np.asarray(values), chunks=True, fletcher32=True)
             datasets[name] = f"/solutions/{name}"
         handle.flush()
     temporary.replace(destination)
@@ -1016,15 +1114,23 @@ def _load_shared_unpreconditioned_solves(source: Path) -> list[dict[str, Any]] |
 MAX_OPERATOR_COLUMNS = 30
 
 
+def _operator_column_limit() -> int:
+    width = int(os.environ.get("RSRS_DIAGNOSTIC_BATCH_SIZE", MAX_OPERATOR_COLUMNS))
+    if width < 1:
+        raise ValueError("RSRS_DIAGNOSTIC_BATCH_SIZE must be positive")
+    return min(width, MAX_OPERATOR_COLUMNS)
+
+
 def _chunked_matrix_call(method, values: np.ndarray) -> np.ndarray:
     """Apply a matrix method without giving a backend more than 30 RHS."""
 
-    if values.ndim != 2 or values.shape[1] <= MAX_OPERATOR_COLUMNS:
+    width = _operator_column_limit()
+    if values.ndim != 2 or values.shape[1] <= width:
         return np.asarray(method(values))
     return np.concatenate(
         [
-            np.asarray(method(values[:, start : start + MAX_OPERATOR_COLUMNS]))
-            for start in range(0, values.shape[1], MAX_OPERATOR_COLUMNS)
+            np.asarray(method(values[:, start : start + width]))
+            for start in range(0, values.shape[1], width)
         ],
         axis=1,
     )
@@ -1033,6 +1139,8 @@ def _chunked_matrix_call(method, values: np.ndarray) -> np.ndarray:
 def _apply(operator: Any, values: np.ndarray) -> np.ndarray:
     if values.ndim == 1 and hasattr(operator, "matvec"):
         return np.asarray(operator.matvec(values))
+    if values.ndim == 2 and _operator_column_limit() == 1 and hasattr(operator, "matvec"):
+        return np.column_stack([operator.matvec(column) for column in values.T])
     if values.ndim == 2 and hasattr(operator, "matmat"):
         return _chunked_matrix_call(operator.matmat, values)
     return _chunked_matrix_call(operator.__matmul__, values)
@@ -1050,6 +1158,7 @@ def _progress_apply(
     if values.ndim != 2:
         return _apply(operator, values)
     columns = values.shape[1]
+    batch_size = min(batch_size, _operator_column_limit())
     outputs = []
     for start in range(0, columns, batch_size):
         stop = min(start + batch_size, columns)
@@ -1070,6 +1179,8 @@ def _progress_apply(
 def _adjoint_apply(operator: Any, values: np.ndarray) -> np.ndarray:
     """Apply the Hermitian adjoint using an explicit algebraic transpose."""
 
+    if values.ndim == 2 and _operator_column_limit() == 1:
+        return np.column_stack([_adjoint_apply(operator, column) for column in values.T])
     # Some symmetric matrix-free backends deliberately do not implement a
     # separate transpose traversal.  For A^T=A, A^*x=conj(A conj(x)).
     if bool(getattr(operator, "symmetric", False)):
@@ -1453,6 +1564,7 @@ def _errors(
     probes: int,
     spectral_options: Mapping[str, Any] | None = None,
     historical_options: Mapping[str, Any] | None = None,
+    stages=None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     dimension = int(operator.shape[0])
     dtype = np.dtype(getattr(operator, "dtype", factors.dtype))
@@ -1483,47 +1595,70 @@ def _errors(
         )
         return value
 
-    probe_started = begin_step("frobenius_probes")
-    rng = np.random.default_rng(seed)
-    test = rng.standard_normal((dimension, probes)).astype(dtype)
-    rhs = rng.standard_normal((dimension, probes)).astype(dtype)
-    if np.issubdtype(dtype, np.complexfloating):
-        test += 1j * rng.standard_normal(test.shape)
-        rhs += 1j * rng.standard_normal(rhs.shape)
+    exact_dense = callable(getattr(operator, "dense", None)) and dimension <= 2048
+    prior = stages.load("frobenius") if stages else None
+    if prior is None:
+        probe_started = begin_step("frobenius_probes")
+        rng = np.random.default_rng(seed)
+        test = rng.standard_normal((dimension, probes)).astype(dtype)
+        rhs = rng.standard_normal((dimension, probes)).astype(dtype)
+        if np.issubdtype(dtype, np.complexfloating):
+            test += 1j * rng.standard_normal(test.shape)
+            rhs += 1j * rng.standard_normal(rhs.shape)
 
-    true_apply = _progress_apply(
-        operator, test, label="frobenius_target_apply"
-    )
-    approximate_apply = factors.matmat(test)
-    approximate_solution = factors.inverse_matmat(rhs)
-    inverse_image = _progress_apply(
-        operator, approximate_solution, label="frobenius_inverse_residual"
-    )
-    probe_scale = np.sqrt(max(probes, 1))
-    metrics = {
-        "probe_apply_relative_fro": _relerr(approximate_apply, true_apply, "fro"),
-        "inverse_residual_relative_fro": _relerr(inverse_image, rhs, "fro"),
-        "norm_a_fro_estimate": float(np.linalg.norm(true_apply, ord="fro") / probe_scale),
-        "norm_factor_error_fro_estimate": float(
-            np.linalg.norm(approximate_apply - true_apply, ord="fro") / probe_scale
-        ),
-        "inverse_residual_fro_estimate": float(
-            np.linalg.norm(inverse_image - rhs, ord="fro")
-            / probe_scale
-        ),
-    }
-    metrics["norm_a_fro"] = metrics["norm_a_fro_estimate"]
-    metrics["norm_apply_fro"] = metrics["norm_factor_error_fro_estimate"]
-    metrics["err_solve_fro"] = metrics["inverse_residual_fro_estimate"]
-    for name in (
-        "probe_apply_relative_fro",
-        "inverse_residual_relative_fro",
-        "norm_a_fro_estimate",
-        "norm_factor_error_fro_estimate",
-        "inverse_residual_fro_estimate",
-    ):
-        emit_result(name, metrics[name])
-    end_step("frobenius_probes", probe_started)
+        true_apply = _progress_apply(
+            operator, test, label="frobenius_target_apply"
+        )
+        approximate_apply = factors.matmat(test)
+        approximate_solution = factors.inverse_matmat(rhs)
+        inverse_image = _progress_apply(
+            operator, approximate_solution, label="frobenius_inverse_residual"
+        )
+        # Each complex entry has independent unit-variance real and imaginary parts.
+        variance = 2 if np.issubdtype(dtype, np.complexfloating) else 1
+        probe_scale = np.sqrt(max(probes, 1) * variance)
+        metrics = {
+            "probe_apply_relative_fro": _relerr(approximate_apply, true_apply, "fro"),
+            "inverse_residual_relative_fro": _relerr(inverse_image, rhs, "fro"),
+            "norm_a_fro_estimate": float(np.linalg.norm(true_apply, ord="fro") / probe_scale),
+            "norm_factor_error_fro_estimate": float(
+                np.linalg.norm(approximate_apply - true_apply, ord="fro") / probe_scale
+            ),
+            "inverse_residual_fro_estimate": float(
+                np.linalg.norm(inverse_image - rhs, ord="fro")
+                / probe_scale
+            ),
+        }
+        metrics["norm_a_fro"] = metrics["norm_a_fro_estimate"]
+        metrics["norm_apply_fro"] = metrics["norm_factor_error_fro_estimate"]
+        metrics["err_solve_fro"] = metrics["inverse_residual_fro_estimate"]
+        for name in (
+            "probe_apply_relative_fro",
+            "inverse_residual_relative_fro",
+            "norm_a_fro_estimate",
+            "norm_factor_error_fro_estimate",
+            "inverse_residual_fro_estimate",
+        ):
+            emit_result(name, metrics[name])
+        del test, true_apply, inverse_image, approximate_apply
+        if not exact_dense:
+            del approximate_solution, rhs
+        end_step("frobenius_probes", probe_started)
+
+        if stages:
+            arrays = dict(rhs=rhs, approximate_solution=approximate_solution) if exact_dense else {}
+            stages.save("frobenius", dict(metrics=metrics, normalized=True, seconds=step_timings["frobenius_probes"]), **arrays)
+    else:
+        record, arrays = prior
+        metrics = record["metrics"]
+        if not record.get("normalized") and np.issubdtype(dtype, np.complexfloating):
+            for key in ("norm_a_fro_estimate", "norm_factor_error_fro_estimate", "inverse_residual_fro_estimate",
+                        "norm_a_fro", "norm_apply_fro", "err_solve_fro"):
+                metrics[key] /= np.sqrt(2)
+        step_timings["frobenius_probes"] = record["seconds"]
+        if exact_dense:
+            rhs, approximate_solution = arrays["rhs"], arrays["approximate_solution"]
+        print("[resume] reused Frobenius diagnostics", flush=True)
 
     historical = dict(historical_options or {})
     historical_seed = int(historical.pop("seed", seed + 2000))
@@ -1532,60 +1667,81 @@ def _errors(
     if historical:
         raise ValueError(f"unknown historical-diagnostic options: {sorted(historical)}")
 
-    adjoint_started = begin_step("adjoint_consistency")
-    adjoint_width = 8
-    adjoint_rng = np.random.default_rng(historical_seed + 1)
-    adjoint_test = adjoint_rng.standard_normal((dimension, 2 * adjoint_width)).astype(dtype)
-    if np.issubdtype(dtype, np.complexfloating):
-        adjoint_test += 1j * adjoint_rng.standard_normal(adjoint_test.shape)
-    factor_adjoint = lambda x: factors.apply(x, conjugate=True)
-    inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
-    metrics["adjoint_consistency_error"] = emit_result(
-        "adjoint_consistency_error",
-        timed_operation(
-            "rsrs_adjoint_consistency",
-            lambda: _adjoint_consistency(
-                factors.matmat, factor_adjoint, adjoint_test
+    prior = stages.load("adjoint_consistency") if stages else None
+    if prior is None:
+        adjoint_started = begin_step("adjoint_consistency")
+        adjoint_width = 8
+        adjoint_rng = np.random.default_rng(historical_seed + 1)
+        adjoint_test = adjoint_rng.standard_normal((dimension, 2 * adjoint_width)).astype(dtype)
+        if np.issubdtype(dtype, np.complexfloating):
+            adjoint_test += 1j * adjoint_rng.standard_normal(adjoint_test.shape)
+        factor_adjoint = lambda x: factors.apply(x, conjugate=True)
+        inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
+        metrics["adjoint_consistency_error"] = emit_result(
+            "adjoint_consistency_error",
+            timed_operation(
+                "rsrs_adjoint_consistency",
+                lambda: _adjoint_consistency(
+                    factors.matmat, factor_adjoint, adjoint_test
+                ),
             ),
-        ),
-    )
-    metrics["adjoint_consistency_error_inv"] = emit_result(
-        "adjoint_consistency_error_inv",
-        timed_operation(
-            "rsrs_inverse_adjoint_consistency",
-            lambda: _adjoint_consistency(
-                factors.inverse_matmat, inverse_adjoint, adjoint_test
+        )
+        metrics["adjoint_consistency_error_inv"] = emit_result(
+            "adjoint_consistency_error_inv",
+            timed_operation(
+                "rsrs_inverse_adjoint_consistency",
+                lambda: _adjoint_consistency(
+                    factors.inverse_matmat, inverse_adjoint, adjoint_test
+                ),
             ),
-        ),
-    )
-    self_test = adjoint_test[:, :adjoint_width]
-    self_forward = timed_operation(
-        "rsrs_forward_for_self_adjoint_check", lambda: factors.matmat(self_test)
-    )
-    self_adjoint = timed_operation(
-        "rsrs_adjoint_for_self_adjoint_check", lambda: factor_adjoint(self_test)
-    )
-    metrics["self_adjoint_apply_error"] = emit_result(
-        "self_adjoint_apply_error",
-        _column_max_relative(self_adjoint, self_forward),
-    )
-    end_step("adjoint_consistency", adjoint_started)
+        )
+        self_test = adjoint_test[:, :adjoint_width]
+        self_forward = timed_operation(
+            "rsrs_forward_for_self_adjoint_check", lambda: factors.matmat(self_test)
+        )
+        self_adjoint = timed_operation(
+            "rsrs_adjoint_for_self_adjoint_check", lambda: factor_adjoint(self_test)
+        )
+        metrics["self_adjoint_apply_error"] = emit_result(
+            "self_adjoint_apply_error",
+            _column_max_relative(self_adjoint, self_forward),
+        )
+        end_step("adjoint_consistency", adjoint_started)
+
+        if stages:
+            stages.save("adjoint_consistency", dict(metrics=metrics, seconds=step_timings["adjoint_consistency"]))
+    else:
+        record, _ = prior
+        for key in ("adjoint_consistency_error", "adjoint_consistency_error_inv", "self_adjoint_apply_error"):
+            metrics[key] = record["metrics"][key]
+        step_timings["adjoint_consistency"] = record["seconds"]
+        print("[resume] reused adjoint_consistency", flush=True)
 
     # Match the old sampled solve check: draw a known real-valued solution,
     # form b=A x, then compare F^{-1}b with x.
-    solve_started = begin_step("known_solution_check")
-    solve_rng = np.random.default_rng(historical_seed + 2)
-    known_solution = solve_rng.standard_normal(dimension).astype(dtype)
-    known_rhs = timed_operation(
-        "known_solution_target_forward", lambda: _apply(operator, known_solution)
-    )
-    recovered_solution = timed_operation(
-        "known_solution_rsrs_inverse", lambda: factors.inverse_matvec(known_rhs)
-    )
-    metrics["solve_error_rhs"] = emit_result(
-        "solve_error_rhs", _relerr(recovered_solution, known_solution)
-    )
-    end_step("known_solution_check", solve_started)
+    prior = stages.load("known_solution_check") if stages else None
+    if prior is None:
+        solve_started = begin_step("known_solution_check")
+        solve_rng = np.random.default_rng(historical_seed + 2)
+        known_solution = solve_rng.standard_normal(dimension).astype(dtype)
+        known_rhs = timed_operation(
+            "known_solution_target_forward", lambda: _apply(operator, known_solution)
+        )
+        recovered_solution = timed_operation(
+            "known_solution_rsrs_inverse", lambda: factors.inverse_matvec(known_rhs)
+        )
+        metrics["solve_error_rhs"] = emit_result(
+            "solve_error_rhs", _relerr(recovered_solution, known_solution)
+        )
+        end_step("known_solution_check", solve_started)
+
+        if stages:
+            stages.save("known_solution_check", dict(metrics=metrics, seconds=step_timings["known_solution_check"]))
+    else:
+        record, _ = prior
+        metrics["solve_error_rhs"] = record["metrics"]["solve_error_rhs"]
+        step_timings["known_solution_check"] = record["seconds"]
+        print("[resume] reused known_solution_check", flush=True)
 
     dense_builder = getattr(operator, "dense", None)
     estimator_report: dict[str, Any] = {"method": "disabled"}
@@ -1688,6 +1844,14 @@ def _errors(
         }
         if enabled:
             def estimate(name, forward, adjoint, offset):
+                key = "spectral_" + name
+                prior = stages.load(key) if stages else None
+                if prior is not None:
+                    record, _ = prior
+                    estimator_report["estimates"][name] = record["details"]
+                    step_timings[key] = record["details"]["seconds"]
+                    print(f"[resume] reused spectral estimate {name}", flush=True)
+                    return record["value"]
                 print(
                     f"[errors][spectral] estimate={name} starting "
                     f"method={method} max_iterations={iterations} tolerance={tolerance:.3e} "
@@ -1724,6 +1888,8 @@ def _errors(
                     f"seconds={details['seconds']:.3f}",
                     flush=True,
                 )
+                if stages:
+                    stages.save(key, dict(value=value, details=details))
                 return value
 
             factor_apply = lambda x: factors.matmat(x)
@@ -1790,6 +1956,7 @@ def _errors(
                 emit_result(name, metrics[name])
     if "condition_rsrs_estimate_2" in metrics:
         metrics["cond_rsrs_estimate"] = metrics["condition_rsrs_estimate_2"]
+    estimator_report["frobenius_probe_covariance_normalized"] = True
     estimator_report["step_timings_seconds"] = step_timings
     return metrics, estimator_report
 
@@ -1820,6 +1987,7 @@ def run_rsrs(
     timing_options: Mapping[str, Any] | None = None,
     sample_use: str = "full_cache",
     sampling_policy: str = "fixed_then_extend",
+    resume: bool = False,
     case_started: float | None = None,
 ) -> RsrsRunResult:
     from bempp_rsrs import (
@@ -2066,6 +2234,7 @@ def run_rsrs(
     factorization_only_seconds = None
     factor_snapshot_path = None
     factor_snapshot_restored = False
+    level_resume = None
     runtime_logging = bool(dict(timing_options or {}).get("runtime_logging", True))
     try:
         # RSRS owns its Rayon pool through ``factorization_threads``. Limit
@@ -2088,7 +2257,7 @@ def run_rsrs(
                         if factor_snapshot_path is None
                         else factor_snapshot_path.with_suffix(".meta.json")
                     )
-                    snapshot_is_compatible = True
+                    snapshot_is_compatible = False
                     if (
                         checkpoint_resume
                         and factor_snapshot_path is not None
@@ -2140,19 +2309,33 @@ def run_rsrs(
                                     checkpoint = json.loads(checkpoint_path.read_text())
                                     generation = checkpoint.get("workspace_generation")
                                     completed_level = checkpoint.get("completed_level")
-                                    if generation is not None and completed_level is not None:
+                                    if (checkpoint.get("case_fingerprint") == checkpoint_case
+                                            and checkpoint.get("dimension") == session.dimension
+                                            and generation is not None and completed_level is not None):
                                         candidate = (
                                             Path(hdf5_working_directory)
                                             / f"checkpoint_level_{int(completed_level)}_generation_{int(generation)}.h5"
                                         )
+                                        published = checkpoint.get("workspace")
+                                        if published and Path(published).is_file():
+                                            candidate = Path(published)
+                                        elif not candidate.is_file() and case_definition is not None:
+                                            frozen = json.loads((output / "case_definition.json").read_text())
+                                            previous = frozen.get("execution", {}).get("working_directory")
+                                            if previous:
+                                                candidate = Path(previous) / candidate.name
                                         factor_candidate = checkpoint.get("factor_snapshot")
                                         if candidate.exists() and factor_candidate and Path(factor_candidate).exists():
+                                            level_resume = {key: checkpoint.get(key) for key in (
+                                                "completed_level", "next_level", "factorization_seconds",
+                                                "workspace_generation", "consumed_y_rows",
+                                            )}
                                             resume_current_path = str(candidate)
                                             resume_factor_snapshot = str(factor_candidate)
                                             resume_next_level = int(checkpoint.get("next_level", 0))
                                             print(
                                                 "[experiment] resuming native RSRS from checkpoint "
-                                                f"level={resume_next_level} workspace={candidate}",
+                                                f"completed_level={completed_level} next_plan_position={resume_next_level} workspace={candidate}",
                                                 flush=True,
                                             )
                                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -2179,28 +2362,27 @@ def run_rsrs(
                             )
                         )
                     if (
-                        not (
-                            checkpoint_resume
-                            and factor_snapshot_path is not None
-                            and factor_snapshot_path.exists()
-                        )
+                        not factor_snapshot_restored
                         and factor_snapshot_path is not None
                         and hasattr(factors, "save_snapshot")
                     ):
                         factor_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
                         factors.save_snapshot(factor_snapshot_path)
                         if factor_snapshot_meta_path is not None:
-                            factor_snapshot_meta_path.write_text(
+                            temporary_meta = factor_snapshot_meta_path.with_suffix(".tmp")
+                            temporary_meta.write_text(
                                 json.dumps(
                                     {
                                         "case_fingerprint": case_fingerprint,
                                         "dimension": int(session.dimension),
+                                        "sha256": _file_digest(factor_snapshot_path),
                                         "created_utc": datetime.now(timezone.utc).isoformat(),
                                     },
                                     indent=2,
                                 )
                                 + "\n"
                             )
+                            temporary_meta.replace(factor_snapshot_meta_path)
                         print(
                             "[experiment] saved RSRS factor snapshot "
                             f"path={factor_snapshot_path}",
@@ -2260,51 +2442,6 @@ def run_rsrs(
         blas_threads=rsrs_apply_blas_threads,
         openmp_threads=rsrs_apply_openmp_threads,
     )
-    target_openmp_limiter = None
-    if target_openmp_threads is not None:
-        target_openmp_limiter = threadpool_limits(
-            limits=target_openmp_threads, user_api="openmp"
-        )
-    if target_numba_threads is not None:
-        try:
-            import numba
-
-            numba.set_num_threads(target_numba_threads)
-        except ImportError:
-            pass
-    assembly_accounting = dict(assembly_accounting or {})
-    early_target_seconds = assembly_accounting.get("target", {}).get("counted_seconds", 0.0)
-    if operator is None and target_operator_spec == reported_sampling_operator_spec:
-        operator = sampling_operator
-    if operator is None:
-        print("[experiment] assembling target operator for diagnostics after factorization", flush=True)
-        assembly_started = time.perf_counter()
-        operator = create_operator(target_operator_spec)
-        elapsed = time.perf_counter() - assembly_started
-        assembly_accounting["target"] = dict(seconds=elapsed, counted_seconds=elapsed,
-                                              unique_seconds=elapsed, constructed=True)
-    expected_shape = (int(manifest["dimension"]), int(manifest["dimension"]))
-    if tuple(operator.shape) != expected_shape:
-        raise ValueError(
-            f"target operator shape {operator.shape} does not match sampled "
-            f"operator shape {expected_shape}"
-        )
-    target_points = getattr(operator, "points", None)
-    if target_points is not None:
-        target_points = np.asarray(target_points)
-        if target_points.shape != np.asarray(points).shape or not np.allclose(
-            target_points, points, rtol=1.0e-12, atol=1.0e-13
-        ):
-            raise ValueError(
-                "target and sampling operators do not use the same ordered geometry"
-            )
-    print(
-        "[experiment] target operator threading "
-        f"openmp_threads={target_openmp_threads or 'inherited'} "
-        f"numba_threads={target_numba_threads or 'inherited'} "
-        f"rayon_threads={os.environ.get('RAYON_NUM_THREADS', 'inherited')}",
-        flush=True,
-    )
     gmres_configuration = dict(gmres_options or {})
     spectral_configuration = dict(spectral_options or {})
     historical_configuration = dict(historical_options or {})
@@ -2355,6 +2492,7 @@ def run_rsrs(
         "dtype": str(dtype),
         "sample_count": loaded_sample_count,
         "selected_sample_count": selected_sample_count,
+        "points_sha256": hashlib.sha256(np.ascontiguousarray(points, dtype="<f8")).hexdigest(),
         "available_sample_count": available_sample_count,
         "sample_use": sample_use,
         "sampling_policy": sampling_policy,
@@ -2385,6 +2523,7 @@ def run_rsrs(
             if factor_snapshot_path is None
             else str(factor_snapshot_path),
             "factor_snapshot_restored": factor_snapshot_restored,
+            "resumed_from_level_checkpoint": level_resume,
             "checkpoint_artifacts": checkpoint_artifacts,
         },
         "rsrs": native_rsrs_report,
@@ -2407,114 +2546,200 @@ def run_rsrs(
         report["rsrs"]["ranks"] = rank_report["summary"]
     _print_rsrs_runtime_statistics(report)
 
+    # Rust owns only the factors at this point. Drop the sampling handoff,
+    # native tree and Python references before constructing the target operator.
+    if operator is None and target_operator_spec == reported_sampling_operator_spec:
+        operator = sampling_operator
+    del sketch_inputs, session, sampling_operator
+    gc.collect()
+    if case_started is not None:
+        early_target = (assembly_accounting or {}).get("target", {}).get("counted_seconds", 0.0)
+        report["timings_seconds"]["preconditioner_setup"] = factorization_finished - case_started - early_target
+    _write_report_files(output, report)
+    if case_definition is not None and catalog_path is not None:
+        update_catalog(catalog_path, case_definition, report)
+    return _finish_factorized_case(
+        diagnostic_factors, report, output, case_definition, catalog_path,
+        operator=operator, points=points, sampling_report=sampling_report, resume=resume,
+    )
+
+
+def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
+                            catalog_path, *, operator=None, points=None, sampling_report=None, resume=False):
+    from so_kernels import create_operator
+
+    execution = report["execution"]
+    target_openmp_threads = execution["target_openmp_threads"]
+    target_numba_threads = execution["target_numba_threads"]
+    rsrs_apply_blas_threads = execution["rsrs_apply_blas_threads"]
+    target_operator_spec = report["operator"]
+    reported_sampling_operator_spec = report["sampling_operator"]
+    assembly_accounting = report["assembly"]
+    config = report["diagnostics_configuration"]
+    gmres_configuration = config["gmres"]
+    spectral_options = config["spectral"]
+    historical_options = config["historical_errors"]
+    error_probes, error_seed = config["error_probes"], config["error_seed"]
+    case_fingerprint = report["case_fingerprint"]
+    stages = _StageFiles(output, case_fingerprint, resume) if case_fingerprint else None
+    if report["status"] == "complete":
+        return RsrsRunResult(diagnostic_factors, report)
+    target_openmp_limiter = None
+    if target_openmp_threads is not None:
+        target_openmp_limiter = threadpool_limits(
+            limits=target_openmp_threads, user_api="openmp"
+        )
+    if target_numba_threads is not None:
+        try:
+            import numba
+
+            numba.set_num_threads(target_numba_threads)
+        except ImportError:
+            pass
+    assembly_accounting = dict(assembly_accounting or {})
+    if operator is None:
+        print("[experiment] assembling target operator for diagnostics after factorization", flush=True)
+        assembly_started = time.perf_counter()
+        operator = create_operator(target_operator_spec)
+        elapsed = time.perf_counter() - assembly_started
+        assembly_accounting["target"] = dict(seconds=elapsed, counted_seconds=elapsed,
+                                              unique_seconds=elapsed, constructed=True)
+    expected_shape = (int(report["dimension"]), int(report["dimension"]))
+    if tuple(operator.shape) != expected_shape:
+        raise ValueError(
+            f"target operator shape {operator.shape} does not match sampled "
+            f"operator shape {expected_shape}"
+        )
+    target_points = getattr(operator, "points", None)
+    if target_points is not None and report.get("points_sha256") and points is None:
+        if hashlib.sha256(np.ascontiguousarray(target_points, dtype="<f8")).hexdigest() != report["points_sha256"]:
+            raise ValueError("target geometry differs from the geometry used for the factor snapshot")
+    if points is not None and target_points is not None:
+        target_points = np.asarray(target_points)
+        if target_points.shape != np.asarray(points).shape or not np.allclose(
+            target_points, points, rtol=1.0e-12, atol=1.0e-13
+        ):
+            raise ValueError(
+                "target and sampling operators do not use the same ordered geometry"
+            )
+    print(
+        "[experiment] target operator threading "
+        f"openmp_threads={target_openmp_threads or 'inherited'} "
+        f"numba_threads={target_numba_threads or 'inherited'} "
+        f"rayon_threads={os.environ.get('RAYON_NUM_THREADS', 'inherited')}",
+        flush=True,
+    )
+    if "gmres" not in report["completed_stages"]:
+        report["assembly"] = assembly_accounting
+
     def persist_report() -> None:
         _write_report_files(output, report)
         if case_definition is not None and case_fingerprint and catalog_path is not None:
             update_catalog(catalog_path, case_definition, report)
 
-    persist_report()
-    print(
-        f"[experiment] progressive report saved stage=factorization output={output}",
-        flush=True,
-    )
-
-    gmres_options = dict(gmres_configuration)
-    print(
-        "[experiment] starting early approximate-inverse and GMRES checks "
-        f"rsrs_apply_rayon_threads={options.threads.apply_threads} "
-        f"rsrs_apply_blas_threads={rsrs_apply_blas_threads}",
-        flush=True,
-    )
-    gmres_started = time.perf_counter()
-    reuse_unpreconditioned = gmres_options.pop("reuse_unpreconditioned_from", None)
-    gmres_result, solution_arrays = _gmres_report(
-        operator,
-        diagnostic_factors,
-        mode=str(gmres_options.pop("mode", "none")),
-        tolerance=float(gmres_options.pop("tolerance", 1.0e-7)),
-        max_iterations=int(gmres_options.pop("max_iterations", 500)),
-        restart=gmres_options.pop("restart", None),
-        rhs_count=int(gmres_options.pop("rhs_count", 1)),
-        rhs_source=str(gmres_options.pop("rhs_source", "operator")),
-        seed=int(gmres_options.pop("seed", 1701)),
-        log_every=int(gmres_options.pop("log_every", 1)),
-    )
-    if gmres_options:
-        raise ValueError(f"unknown GMRES options: {sorted(gmres_options)}")
-    if reuse_unpreconditioned:
-        _reuse_unpreconditioned_solution(
-            Path(reuse_unpreconditioned), solution_arrays
+    if "gmres" not in report["completed_stages"]:
+        gmres_options = dict(gmres_configuration)
+        print(
+            "[experiment] starting early approximate-inverse and GMRES checks "
+            f"rsrs_apply_rayon_threads={report['configuration'].get('threads', {}).get('rayon_threads', 1)} "
+            f"rsrs_apply_blas_threads={rsrs_apply_blas_threads}",
+            flush=True,
         )
-        gmres_result["reused_unpreconditioned_from"] = str(reuse_unpreconditioned)
-        shared_records = _load_shared_unpreconditioned_solves(
-            Path(reuse_unpreconditioned)
+        gmres_started = time.perf_counter()
+        reuse_unpreconditioned = gmres_options.pop("reuse_unpreconditioned_from", None)
+        gmres_result, solution_arrays = _gmres_report(
+            operator,
+            diagnostic_factors,
+            mode=str(gmres_options.pop("mode", "none")),
+            tolerance=float(gmres_options.pop("tolerance", 1.0e-7)),
+            max_iterations=int(gmres_options.pop("max_iterations", 500)),
+            restart=gmres_options.pop("restart", None),
+            rhs_count=int(gmres_options.pop("rhs_count", 1)),
+            rhs_source=str(gmres_options.pop("rhs_source", "operator")),
+            seed=int(gmres_options.pop("seed", 1701)),
+            log_every=int(gmres_options.pop("log_every", 1)),
+            stages=stages,
         )
-        if shared_records:
-            gmres_result.setdefault("solves", {})["unpreconditioned"] = shared_records
-            gmres_result["shared_unpreconditioned"] = True
-            report["shared_unpreconditioned_gmres"] = {
-                "source": str(reuse_unpreconditioned),
-                "solves": {"unpreconditioned": shared_records},
-            }
-            print(
-                "[gmres][unpreconditioned] reused timing records "
-                f"rhs={len(shared_records)} source={Path(reuse_unpreconditioned).parent}",
-                flush=True,
+        if gmres_options:
+            raise ValueError(f"unknown GMRES options: {sorted(gmres_options)}")
+        if reuse_unpreconditioned:
+            _reuse_unpreconditioned_solution(
+                Path(reuse_unpreconditioned), solution_arrays
             )
-    solution_datasets = _write_solutions_h5(
-        output,
-        solution_arrays,
-        metadata={
-            "case_fingerprint": report["case_fingerprint"],
-            "operator": target_operator_spec,
-            "sampling_operator": reported_sampling_operator_spec,
-            "gmres_configuration": gmres_configuration,
-        },
-    )
-    if solution_datasets:
-        gmres_result["solutions_file"] = "solutions.h5"
-        gmres_result["solution_datasets"] = solution_datasets
-    gmres_seconds = time.perf_counter() - gmres_started
-    print(
-        f"[experiment] approximate-inverse and GMRES checks complete "
-        f"seconds={gmres_seconds:.3f}",
-        flush=True,
-    )
-    report.update(
-        {
-            "updated_utc": datetime.now(timezone.utc).isoformat(),
-            "status": "solves_complete",
-            "completed_stages": ["factorization", "gmres"],
-            "gmres": gmres_result,
-        }
-    )
-    report["timings_seconds"]["gmres"] = gmres_seconds
-    if case_started is not None:
-        # This spans planning, sketch generation/extension, I/O and factorization.
-        # Target assembly is also required by unpreconditioned GMRES.
-        report["timings_seconds"]["preconditioner_setup"] = factorization_finished - case_started - early_target_seconds
-        comparison = gmres_solve_comparison(
-            gmres_result["solves"], int(gmres_configuration.get("rhs_count", 1)),
-            report["timings_seconds"]["preconditioner_setup"],
+            gmres_result["reused_unpreconditioned_from"] = str(reuse_unpreconditioned)
+            shared_records = _load_shared_unpreconditioned_solves(
+                Path(reuse_unpreconditioned)
+            )
+            if shared_records:
+                gmres_result.setdefault("solves", {})["unpreconditioned"] = shared_records
+                gmres_result["shared_unpreconditioned"] = True
+                report["shared_unpreconditioned_gmres"] = {
+                    "source": str(reuse_unpreconditioned),
+                    "solves": {"unpreconditioned": shared_records},
+                }
+                print(
+                    "[gmres][unpreconditioned] reused timing records "
+                    f"rhs={len(shared_records)} source={Path(reuse_unpreconditioned).parent}",
+                    flush=True,
+                )
+        solution_datasets = _write_solutions_h5(
+            output,
+            solution_arrays,
+            metadata={
+                "case_fingerprint": report["case_fingerprint"],
+                "operator": target_operator_spec,
+                "sampling_operator": reported_sampling_operator_spec,
+                "gmres_configuration": gmres_configuration,
+            },
         )
-        gmres_result["solve_comparison"] = comparison
-        print(f"[gmres][comparison] {json.dumps(comparison)}", flush=True)
-    persist_report()
-    print(
-        f"[experiment] progressive report saved stage=gmres output={output}",
-        flush=True,
-    )
-    diagnostic_cost_estimate = _diagnostic_cost_estimate(
-        operator,
-        diagnostic_factors,
-        seed=error_seed,
-        probes=error_probes,
-        spectral_options=spectral_options,
-        historical_options=historical_options,
-    )
+        if solution_datasets:
+            gmres_result["solutions_file"] = "solutions.h5"
+            gmres_result["solution_datasets"] = solution_datasets
+        gmres_seconds = time.perf_counter() - gmres_started
+        print(
+            f"[experiment] approximate-inverse and GMRES checks complete "
+            f"seconds={gmres_seconds:.3f}",
+            flush=True,
+        )
+        report.update(
+            {
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+                "status": "solves_complete",
+                "completed_stages": ["factorization", "gmres"],
+                "gmres": gmres_result,
+            }
+        )
+        report["timings_seconds"]["gmres"] = gmres_seconds
+        if "preconditioner_setup" in report["timings_seconds"]:
+            # This spans planning, sketch generation/extension, I/O and factorization.
+            # Target assembly is also required by unpreconditioned GMRES.
+            comparison = gmres_solve_comparison(
+                gmres_result["solves"], int(gmres_configuration.get("rhs_count", 1)),
+                report["timings_seconds"]["preconditioner_setup"],
+            )
+            gmres_result["solve_comparison"] = comparison
+            print(f"[gmres][comparison] {json.dumps(comparison)}", flush=True)
+        persist_report()
+        print(
+            f"[experiment] progressive report saved stage=gmres output={output}",
+            flush=True,
+        )
+        del solution_arrays
+    else:
+        print("[resume] reusing saved GMRES report and solutions; starting error diagnostics", flush=True)
+    cost = stages.load("diagnostic_cost") if stages else None
+    if cost is None:
+        diagnostic_cost_estimate = _diagnostic_cost_estimate(
+            operator, diagnostic_factors, seed=error_seed, probes=error_probes,
+            spectral_options=spectral_options, historical_options=historical_options,
+        )
+        if stages:
+            stages.save("diagnostic_cost", diagnostic_cost_estimate)
+    else:
+        diagnostic_cost_estimate, _ = cost
     print(
         "[experiment] starting remaining error diagnostics "
-        f"rsrs_apply_rayon_threads={options.threads.apply_threads} "
+        f"rsrs_apply_rayon_threads={report['configuration'].get('threads', {}).get('rayon_threads', 1)} "
         f"rsrs_apply_blas_threads={rsrs_apply_blas_threads} "
         f"OMP_NUM_THREADS={os.environ.get('OMP_NUM_THREADS', 'inherited')} "
         f"OPENBLAS_NUM_THREADS={os.environ.get('OPENBLAS_NUM_THREADS', 'inherited')} "
@@ -2525,17 +2750,18 @@ def run_rsrs(
     errors, error_estimation = _errors(
         operator,
         diagnostic_factors,
+        stages=stages,
         seed=error_seed,
         probes=error_probes,
         spectral_options=spectral_options,
         historical_options=historical_options,
     )
     errors["tot_num_samples"] = int(
-        factors.report.get("max_active_samples_used", factors.report.get("active_samples", 0))
+        report["rsrs"].get("max_active_samples_used", report["rsrs"].get("active_samples", 0))
     )
     errors["max_active_samples_used"] = errors["tot_num_samples"]
-    errors["loaded_sample_count"] = loaded_sample_count
-    errors["residual_size"] = int(factors.report.get("residual_size", 0))
+    errors["loaded_sample_count"] = report["sample_count"]
+    errors["residual_size"] = int(report["rsrs"].get("residual_size", 0))
     error_seconds = time.perf_counter() - error_started
     print(
         f"[errors][result] tot_num_samples={errors['tot_num_samples']}\n"
@@ -2564,7 +2790,7 @@ def run_rsrs(
     timing_report = build_timing_report(
         report,
         sampling_report=sampling_report,
-        assembly=assembly_accounting,
+        assembly=report["assembly"],
     )
     report["timing_report"] = timing_report
     persist_report()
@@ -2573,10 +2799,84 @@ def run_rsrs(
     return RsrsRunResult(diagnostic_factors, report)
 
 
-def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = None) -> RsrsRunResult | dict[str, Any]:
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(4 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _resume_report(output, fingerprint, catalog_path, *, reports_only):
+    path = output / "rsrs_report.json"
+    saved = None
+    if path.is_file():
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            print(f"[resume] cannot read {path}: {error}; checking catalogue", flush=True)
+    if saved is None and catalog_path.is_file():
+        import sqlite3
+        with sqlite3.connect(catalog_path) as connection:
+            row = connection.execute(
+                "SELECT report_json FROM experiments WHERE fingerprint=?", (fingerprint,)
+            ).fetchone()
+        if row:
+            saved = json.loads(row[0])
+    if not saved or saved.get("status") in {"started", "insufficient_samples"}:
+        return None
+    if saved.get("case_fingerprint") != fingerprint:
+        raise ValueError(f"report fingerprint mismatch: {path}")
+    stages = saved["completed_stages"]
+    if "gmres" in stages and saved["gmres"]["mode"] != "none":
+        try:
+            _validate_saved_solutions(output, saved, fingerprint)
+        except (OSError, KeyError, ValueError) as error:
+            print(f"[resume] invalid GMRES artifacts: {error}; recovering individual solves", flush=True)
+            if "factorization" not in stages:
+                return None
+            saved["status"] = "factorization_complete"
+            saved["completed_stages"] = ["factorization"]
+            for key in ("gmres", "errors", "error_estimation", "timing_report", "diagnostic_cost_estimate"):
+                saved.pop(key, None)
+    if saved["status"] == "complete" and reports_only:
+        return saved
+    if "factorization" in stages and not saved["execution"].get("factor_snapshot"):
+        return None
+    return saved
+
+
+def _validate_saved_solutions(output, saved, fingerprint):
+    import h5py
+    gmres_report = saved["gmres"]
+    solutions = output / gmres_report["solutions_file"]
+    with h5py.File(solutions, "r") as handle:
+        if json.loads(handle.attrs["case_fingerprint"]) != fingerprint:
+            raise ValueError(f"GMRES solution fingerprint mismatch: {solutions}")
+        settings = json.loads(handle.attrs["gmres_configuration"])
+        count = int(settings.get("rhs_count", 1))
+        mode = gmres_report["mode"]
+        variants = ["unpreconditioned", "preconditioned"] if mode == "both" else [mode]
+        datasets = gmres_report["solution_datasets"]
+        for name in variants:
+            if (name not in datasets or
+                    [r["rhs"] for r in gmres_report["solves"][name]] != list(range(count))):
+                raise ValueError(f"incomplete GMRES records for {name}: {solutions}")
+        for name in dict.fromkeys(["rhs", *datasets]):
+            data = handle[datasets[name]]
+            if data.shape != (int(saved.get("dimension", handle["rhs"].shape[0])), count):
+                raise ValueError(f"incompatible GMRES dataset {name}: {solutions}")
+            if not all(np.isfinite(data[:, col]).all() for col in range(count)):
+                raise ValueError(f"nonfinite GMRES dataset {name}: {solutions}")
+
+
+def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = None, reports_only: bool = False) -> RsrsRunResult | dict[str, Any]:
     """Execute one complete Python-owned experiment definition."""
     case_started = time.perf_counter()
     definition = dict(case)
+    resume = definition.pop("resume", False)
+    if not isinstance(resume, bool):
+        raise ValueError("resume must be a boolean")
     environment = {
         str(key): str(value) for key, value in dict(definition.get("environment", {})).items()
     }
@@ -2604,7 +2904,43 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     catalog_value = definition.get("catalog")
     catalog_path = Path(catalog_value) if catalog_value else default_catalog_path(output)
     definition["catalog"] = str(catalog_path)
-    case_fingerprint = _write_case_definition(output, definition)
+    case_fingerprint = _write_case_definition(output, definition, resume=resume)
+    if resume:
+        saved = _resume_report(output, case_fingerprint, catalog_path, reports_only=reports_only)
+        if saved is not None:
+            if (saved["status"] == "complete" and reports_only) or "factorization" not in saved["completed_stages"]:
+                _write_report_files(output, saved)
+                update_catalog(catalog_path, definition, saved)
+                return saved
+            from bempp_rsrs import load_factor_snapshot
+            snapshot = Path(saved["execution"]["factor_snapshot"])
+            metadata = json.loads(snapshot.with_suffix(".meta.json").read_text())
+            if (metadata["case_fingerprint"] != case_fingerprint or
+                    metadata["dimension"] != saved["dimension"]):
+                raise ValueError(f"incompatible factor snapshot metadata: {snapshot}")
+            if metadata.get("sha256") and _file_digest(snapshot) != metadata["sha256"]:
+                raise ValueError(f"factor snapshot checksum mismatch: {snapshot}")
+            print(f"[resume] loading completed factors path={snapshot} "
+                  f"stage={saved['status']} (no sample workspace required)", flush=True)
+            _, options = _native_rsrs_configuration(dict(definition.get("rsrs", {})))
+            factors = load_factor_snapshot(snapshot, dtype=saved["dtype"],
+                                           dimension=saved["dimension"], apply_threads=options.threads.apply_threads)
+            saved["execution"]["factor_snapshot_restored"] = True
+            wrapped = _SingleBlasRsrsFactors(
+                factors, dimension=saved["dimension"], dtype=saved["dtype"],
+                blas_threads=saved["execution"]["rsrs_apply_blas_threads"],
+                openmp_threads=saved["execution"]["rsrs_apply_openmp_threads"],
+            )
+            wrapped.report = saved["rsrs"]
+            cache_report = Path(saved["cache"]) / "sampling_report.json"
+            result = _finish_factorized_case(
+                wrapped, saved, output, definition, catalog_path, resume=True,
+                sampling_report=json.loads(cache_report.read_text()) if cache_report.is_file() else None,
+            )
+            update_catalog(catalog_path, definition, result.report)
+            return result
+        execution.setdefault("checkpoint_directory", str(output / "checkpoint"))
+        execution["checkpoint_resume"] = True
     now = datetime.now(timezone.utc).isoformat()
     update_catalog(
         catalog_path,
@@ -2646,6 +2982,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             rhs_source=str(gmres_options.get("rhs_source", "operator")),
             seed=int(gmres_options.get("seed", 1701)),
             log_every=int(gmres_options.get("log_every", 1)),
+            stages=_StageFiles(output, case_fingerprint, resume),
         )
         solution_datasets = _write_solutions_h5(
             output,
@@ -2873,7 +3210,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 sampling_operator_spec=sampling_operator_spec,
                 spectral_options=spectral_options,
                 historical_options=historical_options,
-                execution_options=definition.get("execution", {}),
+                execution_options=execution,
                 environment_options=environment,
                 case_definition=definition,
                 case_fingerprint=case_fingerprint,
@@ -2883,6 +3220,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 assembly_accounting=assembly_accounting,
                 sampling_report=sampling_report,
                 case_started=case_started,
+                resume=resume,
                 timing_options=timing_options,
                 sample_use=sample_use,
                 sampling_policy=sampling_policy,
@@ -2957,7 +3295,7 @@ def run_bundle(cases: list[Mapping[str, Any]], *, reports_only: bool = False) ->
     cache = OperatorCache()
     results = []
     for case in cases:
-        result = run_case(case, operator_cache=cache)
+        result = run_case(case, operator_cache=cache, reports_only=reports_only)
         results.append(result.report if reports_only and isinstance(result, RsrsRunResult) else result)
         del result
     return results

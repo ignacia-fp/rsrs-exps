@@ -56,7 +56,7 @@ new cases do not import it.
 
 On a cluster, `scripts/setup_local.sh` can bootstrap a fresh checkout. By
 default it initializes the external submodules and clones RSRS from the
-`perf/level-budget-workspaces` branch of modular RSRS (pinned at `8eab112`) and so-kernels at `main` into the
+`perf/level-budget-workspaces` branch of modular RSRS (pinned at `3239d51`) and so-kernels at `main` into the
 ignored `.deps/src/` directory when sibling checkouts are not present:
 
 ```bash
@@ -227,3 +227,31 @@ The disk-backed working cache currently stores double-precision formats only:
 real `float64` and complex `complex128`. The Python API rejects `float32` and
 `complex64` HDF5 requests explicitly; use the in-memory sample path for those
 scalar types until conversion-backed storage is implemented.
+
+### Resuming a case
+
+Set the top-level JSON field `"resume": true` on a case or on individual bundle
+entries and use the usual `run-case` or `run-bundle` command. You can enable
+this after an interruption. It does not change the scientific case fingerprint.
+For a new resumable case the default checkpoint directory is `output/checkpoint`.
+HDF5 working caches support checkpoints at completed factorisation levels.
+
+A completed native factor snapshot and its metadata let the runner assemble
+the diagnostic operator without opening the raw sketch cache. Keep the case
+definition, reports, checkpoint, and `solutions.h5` together. The runner
+publishes solve reports before estimating errors. It also saves completed
+right-hand sides by solver variant, diagnostic groups, and individual spectral
+estimates in `stages/`. An interrupted GMRES solve or spectral estimate starts
+again from the beginning of that solve or estimate. Set
+`RSRS_DIAGNOSTIC_BATCH_SIZE=1` for one target-operator column at a time on
+memory-constrained machines. The number and seeds of the probes stay the same.
+
+On resume you can change the mutable workspace directory, HDF5 LRU size,
+column-block width, tile budget and adaptive cache settings. The frozen case
+and its fingerprint stay together. The runner records the requested settings
+in `resume_settings.json`. A level restart requires both its compact workspace
+and its matching factors. An in-memory handoff can restart from committed raw
+sketches. A completed factorisation can skip the sample workspace entirely.
+Keep separate output directories when measuring alternative configurations from
+scratch. The `scripts/benchmark_biegrid_workspaces.py` driver does this for
+arrays, sketches, two fixed HDF5 cache sizes and an adaptive HDF5 cache.
