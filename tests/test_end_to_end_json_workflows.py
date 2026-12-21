@@ -114,7 +114,7 @@ CASES = (
             "diagonal_shift": 2.0,
         },
         1,
-        ("kifmm_py",),
+        ("bempp_cl.api.fmm.kifmm",),
         id="kifmm-laplace-particles",
     ),
 )
@@ -124,7 +124,9 @@ def _require_modules(names: tuple[str, ...]) -> None:
     missing = []
     for name in ("bempp_rsrs", *names):
         try:
-            importlib.import_module(name)
+            module = importlib.import_module(name)
+            if name == "bempp_cl.api.fmm.kifmm" and module._load_kifmm_library(raise_on_error=False) is None:
+                missing.append("native KiFMM shared library")
         except ImportError:
             missing.append(name)
     if missing:
