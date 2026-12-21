@@ -4,7 +4,7 @@
 	branch = main
 [submodule "external/kifmm-for-rsrs"]
 	path = external/kifmm-for-rsrs
-	url = https://github.com/ignacia-fp/kifmm-for-rsrs.git
+	url = https://github.com/ignacia-fp/kifmm.git
 	branch = main
 [submodule "external/exafmm-t"]
 	path = external/exafmm-t

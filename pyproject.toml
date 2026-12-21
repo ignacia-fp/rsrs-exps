@@ -13,7 +13,7 @@ dependencies = [
     "h5py>=3.10,<4",
     "threadpoolctl>=3.5,<4",
     "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@3239d5143459b33c5b97c1683a9ce0b0880da4e1#subdirectory=bindings/python",
-    "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@python-packaging",
+    "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@45c9e758d7210ce4ca937c7854113cdc38050197",
 ]
 
 [project.optional-dependencies]

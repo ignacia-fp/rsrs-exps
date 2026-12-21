@@ -56,8 +56,7 @@ new cases do not import it.
 
 On a cluster, `scripts/setup_local.sh` can bootstrap a fresh checkout. By
 default it initializes the external submodules and clones RSRS from the
-`perf/level-budget-workspaces` branch of modular RSRS (pinned at `3239d51`) and so-kernels at `main` into the
-ignored `.deps/src/` directory when sibling checkouts are not present:
+`perf/level-budget-workspaces` branch of modular RSRS (pinned at `3239d51`) into the ignored `.deps/src/` directory when the RSRS sibling checkout is not present, and fetches the optimized so-kernels revision `45c9e75` into `.deps/src/` by default. The default installation also fetches the optimized Bempp-cl (`9ac86a1`) and KiFMM (`3c0328a`) repositories separately from the original submodules. KiFMM is built with SLEEF, OpenBLAS and host SIMD instructions.
 
 ```bash
 bash scripts/setup_local.sh --python python3.10
@@ -66,8 +65,17 @@ source .rsrs-env.sh
 ```
 
 Set `AUTO_FETCH_REPOS=0` for an offline installation, or set `RSRS_ROOT` and
-`SO_KERNELS_ROOT` to existing checkouts. The RSRS package dependency is pinned
-to the tested modular refactoring commit.
+`SO_KERNELS_ROOT` to existing checkouts. `LOCAL_BEMPP_DIR` and `LOCAL_KIFMM_DIR`
+select existing optimized backend checkouts. The generated `.rsrs-env.sh`
+exports `BEMPP_KIFMM_LIBRARY` for the same compiled library. `KIFMM_FEATURES`
+and `KIFMM_RUSTFLAGS` override the native build settings. The RSRS package
+dependency is pinned to the tested modular refactoring commit.
+
+The legacy submodule revisions remain available for historical comparisons.
+To use them explicitly, set `LOCAL_BEMPP_DIR=$PWD/external/bempp-cl`,
+`LOCAL_KIFMM_DIR=$PWD/external/kifmm-for-rsrs` and `KIFMM_BUILD_MODE=legacy`
+before running setup. The optimized so-kernels integration uses the native
+Bempp-cl adapter, so normal sampling does not require `kifmm_py` installed.
 
 ## Create experiments
 

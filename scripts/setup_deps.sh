@@ -8,17 +8,22 @@ WORKSPACE="${WORKSPACE:-$REPO_ROOT}"
 DEPS_DIR="${DEPS_DIR:-$WORKSPACE/.deps}"
 VENV_DIR="${VENV_DIR:-$WORKSPACE/.venv}"
 LOCAL_EXAFMM_DIR="${LOCAL_EXAFMM_DIR:-$WORKSPACE/external/exafmm-t}"
-LOCAL_BEMPP_DIR="${LOCAL_BEMPP_DIR:-$WORKSPACE/external/bempp-cl}"
-LOCAL_KIFMM_DIR="${LOCAL_KIFMM_DIR:-$WORKSPACE/external/kifmm-for-rsrs}"
+BEMPP_REPO_URL="${BEMPP_REPO_URL:-https://github.com/ignacia-fp/bempp-cl.git}"
+BEMPP_REPO_REF="${BEMPP_REPO_REF:-9ac86a1bad593a41e7c810cac6e3d25041f6ef92}"
+KIFMM_REPO_URL="${KIFMM_REPO_URL:-https://github.com/ignacia-fp/kifmm.git}"
+KIFMM_REPO_REF="${KIFMM_REPO_REF:-3c0328a354e452af3890fb1ddf4d0751b1c536ff}"
+KIFMM_BUILD_MODE="${KIFMM_BUILD_MODE:-native}"
+LOCAL_BEMPP_DIR="${LOCAL_BEMPP_DIR:-$DEPS_DIR/src/bempp-cl-${BEMPP_REPO_REF:0:12}}"
+LOCAL_KIFMM_DIR="${LOCAL_KIFMM_DIR:-$DEPS_DIR/src/kifmm-${KIFMM_REPO_REF:0:12}}"
 RSRS_ROOT="${RSRS_ROOT:-$WORKSPACE/../rsrs}"
-SO_KERNELS_ROOT="${SO_KERNELS_ROOT:-$WORKSPACE/../so-kernels}"
 AUTO_FETCH_REPOS="${AUTO_FETCH_REPOS:-1}"
 RSRS_REPO_URL="${RSRS_REPO_URL:-https://github.com/bempp/rsrs.git}"
 # Pin the Python extension to the tested level-budget workspace revision.
 # Users can override this explicitly when testing a different revision.
 RSRS_REPO_REF="${RSRS_REPO_REF:-3239d5143459b33c5b97c1683a9ce0b0880da4e1}"
 SO_KERNELS_REPO_URL="${SO_KERNELS_REPO_URL:-https://github.com/ignacia-fp/so-kernels.git}"
-SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-main}"
+SO_KERNELS_REPO_REF="${SO_KERNELS_REPO_REF:-45c9e758d7210ce4ca937c7854113cdc38050197}"
+SO_KERNELS_ROOT="${SO_KERNELS_ROOT:-$DEPS_DIR/src/so-kernels-${SO_KERNELS_REPO_REF:0:12}}"
 INIT_SUBMODULES="${INIT_SUBMODULES:-1}"
 BUILD_RSRS_EXTENSION="${BUILD_RSRS_EXTENSION:-1}"
 BUILD_KIFMM="${BUILD_KIFMM:-1}"
@@ -101,6 +106,7 @@ ensure_git_checkout() {
 
 if [ "$INIT_SUBMODULES" = "1" ] && [ -f "$REPO_ROOT/.gitmodules" ]; then
   echo "[setup] Initialising repository submodules"
+  git -C "$REPO_ROOT" submodule sync --recursive
   git -C "$REPO_ROOT" submodule update --init --recursive
 fi
 
@@ -114,10 +120,15 @@ if [ ! -e "$RSRS_ROOT/bindings/python/pyproject.toml" ]; then
   fi
 fi
 if [ ! -e "$SO_KERNELS_ROOT/pyproject.toml" ]; then
-  fetched_so_kernels="$DEPS_DIR/src/so-kernels"
-  if ensure_git_checkout "$fetched_so_kernels" "$SO_KERNELS_REPO_URL" "$SO_KERNELS_REPO_REF" "so-kernels"; then
-    SO_KERNELS_ROOT="$fetched_so_kernels"
-  fi
+  ensure_git_checkout "$SO_KERNELS_ROOT" "$SO_KERNELS_REPO_URL" "$SO_KERNELS_REPO_REF" "so-kernels"
+fi
+
+# Fetch optimized backends independently of the pinned legacy submodules.
+if [ ! -f "$LOCAL_BEMPP_DIR/pyproject.toml" ]; then
+  ensure_git_checkout "$LOCAL_BEMPP_DIR" "$BEMPP_REPO_URL" "$BEMPP_REPO_REF" "optimized Bempp-cl"
+fi
+if [ "$BUILD_KIFMM" = "1" ] && [ ! -f "$LOCAL_KIFMM_DIR/kifmm/Cargo.toml" ]; then
+  ensure_git_checkout "$LOCAL_KIFMM_DIR" "$KIFMM_REPO_URL" "$KIFMM_REPO_REF" "optimized KiFMM"
 fi
 
 cpu_count() {
@@ -624,44 +635,56 @@ if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.h5py_installed.ok" ]; then
   touch "$DEPS_DIR/.h5py_installed.ok"
 fi
 
-# ---- bempp-cl (prefers vendored source in this repo) ----
+# ---- Bempp-cl (optimized checkout by default) ----
 require_local_checkout \
   "$LOCAL_BEMPP_DIR" \
   "bempp-cl checkout" \
-  "Run 'git submodule update --init --recursive' so the external repositories are available." \
+  "Allow backend fetching or set LOCAL_BEMPP_DIR to an existing checkout." \
   "pyproject.toml"
 
 BEMPP_INSTALL_SOURCE="$LOCAL_BEMPP_DIR"
 
 if [ "$VENV_CREATED" = "1" ] || [ ! -f "$DEPS_DIR/.bempp_installed.ok" ] || [ "$(cat "$DEPS_DIR/.bempp_installed.ok" 2>/dev/null || true)" != "$BEMPP_INSTALL_SOURCE" ]; then
-  echo "[setup] Installing bempp-cl from submodule checkout at $LOCAL_BEMPP_DIR"
+  echo "[setup] Installing bempp-cl from checkout at $LOCAL_BEMPP_DIR"
   "$UV_BIN" pip install -e "$LOCAL_BEMPP_DIR"
   echo "$BEMPP_INSTALL_SOURCE" > "$DEPS_DIR/.bempp_installed.ok"
 fi
 
 if [ "$BUILD_KIFMM" = "1" ]; then
-  # ---- kifmm-for-rsrs (from checked-out submodule) ----
+  # ---- KiFMM (native optimized shared library by default) ----
   require_local_checkout \
     "$LOCAL_KIFMM_DIR" \
-    "kifmm-for-rsrs checkout" \
-    "Run 'git submodule update --init --recursive' so the external repositories are available." \
-    "kifmm/pyproject.toml"
+    "KiFMM checkout" \
+    "Allow backend fetching or set LOCAL_KIFMM_DIR to an existing checkout." \
+    "kifmm/Cargo.toml"
 
   KIFMM_SOURCE_DIR="$LOCAL_KIFMM_DIR"
   KIFMM_INSTALL_MARKER="$DEPS_DIR/.kifmm_installed.ok"
   KIFMM_INSTALL_SOURCE_FILE="$DEPS_DIR/.kifmm_install_source"
-  KIFMM_INSTALL_SOURCE="$KIFMM_SOURCE_DIR"
+  KIFMM_INSTALL_SOURCE="$KIFMM_SOURCE_DIR|$KIFMM_BUILD_MODE|${KIFMM_FEATURES:-default}|${KIFMM_RUSTFLAGS:-native}"
   KIFMM_PREVIOUS_SOURCE="$(cat "$KIFMM_INSTALL_SOURCE_FILE" 2>/dev/null || true)"
 
-  if [ "$VENV_CREATED" = "1" ] || [ "$KIFMM_PREVIOUS_SOURCE" != "$KIFMM_INSTALL_SOURCE" ] || source_tree_newer_than_marker "$KIFMM_SOURCE_DIR" "$KIFMM_INSTALL_MARKER"; then
-    echo "[setup] Building & installing kifmm-for-rsrs from submodule checkout at $LOCAL_KIFMM_DIR"
-    pushd "$KIFMM_SOURCE_DIR/kifmm" >/dev/null
-    "$MATURIN_BIN" develop --release
-    popd >/dev/null
+  if [ "$VENV_CREATED" = "1" ] || [ "$KIFMM_PREVIOUS_SOURCE" != "$KIFMM_INSTALL_SOURCE" ] || [ ! -f "$KIFMM_SOURCE_DIR/target/release/$(kifmm_library_name)" ] || source_tree_newer_than_marker "$KIFMM_SOURCE_DIR" "$KIFMM_INSTALL_MARKER"; then
+    echo "[setup] Building KiFMM from $LOCAL_KIFMM_DIR ($KIFMM_BUILD_MODE)"
+    case "$KIFMM_BUILD_MODE" in
+      native)
+        bash "$SO_KERNELS_ROOT/scripts/build-kifmm.sh" "$KIFMM_SOURCE_DIR"
+        ;;
+      legacy)
+        pushd "$KIFMM_SOURCE_DIR/kifmm" >/dev/null
+        "$MATURIN_BIN" develop --release
+        popd >/dev/null
+        ;;
+      *) echo "Unknown KIFMM_BUILD_MODE: $KIFMM_BUILD_MODE" >&2; exit 1 ;;
+    esac
     printf '%s\n' "$KIFMM_INSTALL_SOURCE" > "$KIFMM_INSTALL_SOURCE_FILE"
     touch "$KIFMM_INSTALL_MARKER"
   fi
   configure_kifmm_runtime_env "$KIFMM_SOURCE_DIR"
+  if [ "$KIFMM_BUILD_MODE" = "native" ] && [ -z "${BEMPP_KIFMM_LIBRARY:-}" ]; then
+    echo "Optimized KiFMM shared library missing after build" >&2
+    exit 1
+  fi
 else
   echo "[setup] Skipping KiFMM build (BUILD_KIFMM=$BUILD_KIFMM)"
 fi

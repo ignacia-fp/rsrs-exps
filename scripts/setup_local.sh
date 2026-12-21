@@ -19,6 +19,7 @@ APT_PACKAGES=(
   build-essential
   cmake
   clang
+  libclang-dev
   lld
   gfortran
   libssl-dev
