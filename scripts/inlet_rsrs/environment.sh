@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -eo pipefail
+export RSRS_REFRESH_ROOT=/ccc/work/cont003/gen18004/fierroma/rsrs-suite-20261221/experiments/rsrs-refresh-20261222
+export RSRS_PILOT_ROOT=/ccc/work/cont003/gen18004/fierroma/rsrs-suite-20261221/experiments/inlet-rsrs-k27692-tol1e2
+export RSRS_PILOT_SCRATCH=/ccc/scratch/cont003/gen18004/fierroma/inlet-rsrs-k27692-tol1e2
+source "$RSRS_REFRESH_ROOT/activate.sh"
+export RSRS_EXPERIMENT_SCHEDULING_PROFILE="$RSRS_REFRESH_ROOT/sweep/profiles/mixed1.json"
+export PYTHONPATH="$RSRS_PILOT_ROOT:$RSRS_PILOT_ROOT/so-python:$RSRS_PILOT_ROOT/reference:$PYTHONPATH"
+export NUMBA_THREADING_LAYER=tbb OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
+export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1 OMP_MAX_ACTIVE_LEVELS=1 OMP_DYNAMIC=FALSE
+export OMP_PROC_BIND=false OPENBLAS_MAIN_FREE=1 GOTOBLAS_MAIN_FREE=1 MALLOC_ARENA_MAX=2
+unset OMP_PLACES GOMP_CPU_AFFINITY
+mkdir -p "$RSRS_PILOT_SCRATCH" "$RSRS_PILOT_ROOT/cache"
+export NUMBA_CACHE_DIR="$RSRS_PILOT_ROOT/cache" PYTHONUNBUFFERED=1
