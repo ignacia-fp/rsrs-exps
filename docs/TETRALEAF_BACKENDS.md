@@ -39,9 +39,12 @@ under a Tetraleaf cache identity.
 The examples use per-level budgets, inherited minimum rank, six-vector
 sampling, double precision, one sampling process with twelve native workers,
 and six factorisation workers with one-thread BLAS. Change these independently
-for the allocated hardware. The current native worker-workspace cache can
-deadlock under nested Rayon scheduling in older builds, so examples disable
-`reuse_worker_workspaces`. This does not disable compaction or tiling.
+for the allocated hardware. Older native worker-workspace caches could
+deadlock under nested Rayon scheduling, so portable examples disable
+`reuse_worker_workspaces`. RSRS `fbb6ab3` includes a nonblocking scratch-cache
+fallback and has passed the corresponding real/complex native tests;
+calibrated installations may enable reuse. This does not disable compaction
+or tiling. See `IRENE_CACHED_REFRESH.md` for the isolated cluster workflow.
 
 ```
 rsrs-experiment check-backends --fmm-backend tetraleaf --output provenance.json
