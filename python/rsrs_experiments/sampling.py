@@ -428,6 +428,34 @@ def _existing_result(
         return None
 
 
+def _restore_prefix_chunk(output, manifest, chunk, start, stop, fingerprint):
+    """Recreate disposable consolidation chunks from committed raw sketches.
+
+    A separate temporary workspace may have been cleaned after the previous
+    extension. That never makes its immutable raw prefix require new matvecs.
+    Read one batch at a time, including for HDF5-only raw caches.
+    """
+    families=('y_sketch','z_sketch') if manifest['has_z'] else ('y_sketch',)
+    values={}
+    for name in families:
+        array=output/'arrays'/(name+'.npy')
+        if array.is_file():
+            values[name]=read_cache_rows(array,start,stop)
+        else:
+            import h5py
+            with h5py.File(output/'samples.h5','r') as f:
+                group=f['sketches/'+name[0]]
+                data=group['real'][start:stop].astype(np.dtype(manifest['dtype']),copy=False)
+                if 'imag' in group:data.imag=group['imag'][start:stop]
+                values[name]=data
+        if values[name].shape!=(stop-start,int(manifest['dimension'])):
+            raise ValueError('committed raw cache is shorter than its manifest')
+    temporary=chunk.with_suffix('.tmp.npz')
+    np.savez(temporary,row_start=start,row_stop=stop,fingerprint=np.asarray(fingerprint),**values)
+    temporary.replace(chunk)
+    return _existing_result(chunk,start,stop,fingerprint)
+
+
 def _selected_validation(
     total: int, batch_size: int, mode: ValidationMode,
     fresh_ranges: list[tuple[int, int]] | None = None,
@@ -479,6 +507,7 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
         ).encode("utf8")
     ).hexdigest()
     effective_sample_count = config.sample_count
+    previous = None
     manifest_path = output / "manifest.json"
     if config.resume and manifest_path.is_file():
         try:
@@ -495,13 +524,18 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                 )
         except (OSError, ValueError, TypeError):
             raise
-    for row_start, row_stop in _ranges(effective_sample_count, config.batch_size):
+    prefix=min(effective_sample_count,int(previous['sample_count'])) if previous else 0
+    ranges=_ranges(prefix,config.batch_size)
+    ranges += [(prefix+a,prefix+b) for a,b in _ranges(effective_sample_count-prefix,config.batch_size)]
+    for row_start, row_stop in ranges:
         chunk = chunks / f"batch_{row_start:09d}_{row_stop:09d}.npz"
         existing = (
             _existing_result(chunk, row_start, row_stop, fingerprint)
             if config.resume
             else None
         )
+        if existing is None and row_stop<=prefix:
+            existing=_restore_prefix_chunk(output,previous,chunk,row_start,row_stop,fingerprint)
         if existing is not None:
             completed.append(existing)
         else:
