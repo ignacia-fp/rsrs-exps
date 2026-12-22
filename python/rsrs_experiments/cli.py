@@ -73,6 +73,7 @@ def _run(args: argparse.Namespace) -> int:
         _json(args.options),
         output=args.output,
         error_probes=args.error_probes,
+        error_batch_size=args.error_batch_size,
         error_seed=args.error_seed,
         points=args.points,
     )
@@ -85,6 +86,15 @@ def _run_case(args: argparse.Namespace) -> int:
 
     result = run_case(_json(args.case))
     report = result.report if hasattr(result, "report") else result
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _generate_mesh(args: argparse.Namespace) -> int:
+    from .geometries import generate_mesh
+    report = generate_mesh(args.geometry, args.wavenumber, args.ppwl, args.output,
+                           intersection_checker=args.intersection_checker,
+                           nominal_only=args.nominal_only)
     print(json.dumps(report, indent=2))
     return 0
 
@@ -252,7 +262,31 @@ def _scattering(args: argparse.Namespace) -> int:
         include_incident=not args.scattered_only,
         generate_rcs=not args.skip_rcs,
         generate_field_planes=not args.skip_field_planes,
+        potential_tile_points=args.potential_tile_points,
+        destination=args.destination,
     )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _condition(args: argparse.Namespace) -> int:
+    from .conditioning import estimate_saved_case
+    result = estimate_saved_case(
+        args.output, destination=args.destination,
+        apply_threads=args.apply_threads, target_threads=args.target_threads,
+        max_iterations=args.max_iterations, inner_tolerance=args.inner_tolerance,
+        outer_tolerance=args.outer_tolerance, inner_cycles=args.inner_cycles,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result["status"] == "converged_estimate" else 2
+
+
+def _check_backends(args: argparse.Namespace) -> int:
+    from so_kernels.backends import optimized_backend_provenance
+    result = optimized_backend_provenance(args.fmm_backend)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2)+"\n")
     print(json.dumps(result, indent=2))
     return 0
 
@@ -322,7 +356,7 @@ def parser() -> argparse.ArgumentParser:
     )
     sample.add_argument("--sparse-inverse-density", type=int, default=8)
     sample.add_argument("--generator-version", type=int, choices=(1, 2), default=2)
-    sample.add_argument("--symmetry", choices=("auto", "symmetric", "nonsymmetric"), default="auto")
+    sample.add_argument("--symmetry", choices=("auto", "symmetric", "hermitian", "nonsymmetric"), default="auto")
     sample.add_argument("--output", type=Path, required=True)
     sample.add_argument("--no-resume", action="store_true")
     sample.add_argument("--validate", choices=("none", "sampled", "all"), default="none")
@@ -340,11 +374,20 @@ def parser() -> argparse.ArgumentParser:
         help="temporary chunk/worker workspace, preferably node-local scratch",
     )
     sample.set_defaults(handler=_sample)
+    geometry = commands.add_parser("generate-mesh", help="generate a named geometry at a requested wavelength resolution")
+    geometry.add_argument("--geometry", choices=("f16", "f16wt"), required=True)
+    geometry.add_argument("--wavenumber", type=float, required=True)
+    geometry.add_argument("--ppwl", type=float, required=True)
+    geometry.add_argument("--output", type=Path, required=True)
+    geometry.add_argument("--intersection-checker", type=Path)
+    geometry.add_argument("--nominal-only", action="store_true", help="use Gmsh's nominal width without enforcing a longest-edge bound")
+    geometry.set_defaults(handler=_generate_mesh)
     run = commands.add_parser("run", help="factorize a saved sample cache and report errors")
     run.add_argument("--cache", type=Path, required=True)
     run.add_argument("--options", required=True, help="RSRS options JSON object or file")
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--error-probes", type=int, default=30)
+    run.add_argument("--error-batch-size", type=int, default=6)
     run.add_argument("--error-seed", type=int, default=1701)
     run.add_argument("--points", type=Path)
     run.set_defaults(handler=_run)
@@ -411,11 +454,29 @@ def parser() -> argparse.ArgumentParser:
     scattering.add_argument("--planes", nargs="+", choices=("xy", "xz", "yz"), default=("xy", "xz", "yz"))
     scattering.add_argument("--angles", type=int, default=361)
     scattering.add_argument("--plane-points", type=int, default=300)
+    scattering.add_argument("--potential-tile-points", type=int, default=64)
+    scattering.add_argument("--destination", type=Path, help="separate postprocessing directory, preserving previous exports")
     scattering.add_argument("--plane-padding", type=float, default=0.75)
     scattering.add_argument("--scattered-only", action="store_true")
     scattering.add_argument("--skip-rcs", action="store_true")
     scattering.add_argument("--skip-field-planes", action="store_true")
     scattering.set_defaults(handler=_scattering)
+    condition = commands.add_parser(
+        "estimate-condition", help="separately estimate original-target conditioning using saved factors",
+    )
+    condition.add_argument("output", type=Path, help="experiment directory containing saved factors")
+    condition.add_argument("--destination", type=Path, help="independent checkpoint/report directory")
+    condition.add_argument("--max-iterations", type=int, default=40)
+    condition.add_argument("--inner-tolerance", type=float, default=1e-10)
+    condition.add_argument("--outer-tolerance", type=float, default=1e-3)
+    condition.add_argument("--inner-cycles", type=int, default=100)
+    condition.add_argument("--apply-threads", type=int)
+    condition.add_argument("--target-threads", type=int)
+    condition.set_defaults(handler=_condition)
+    backend_check = commands.add_parser("check-backends", help="verify actual optimized backend paths, native ABI and threading")
+    backend_check.add_argument("--output", type=Path)
+    backend_check.add_argument("--fmm-backend", choices=('kifmm', 'tetraleaf'), default='kifmm')
+    backend_check.set_defaults(handler=_check_backends)
     build = commands.add_parser(
         "build", help="build a script using settings contained in one configuration file"
     )

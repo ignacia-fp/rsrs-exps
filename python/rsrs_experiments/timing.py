@@ -12,6 +12,8 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
+from .ram_timing import build_ram_break_even
+
 
 
 def _number(value: Any) -> float:
@@ -313,6 +315,7 @@ def build_timing_report(
             ),
             "direct_rsrs_inverse": rhs_break_even(direct),
         },
+        "ram_break_even": build_ram_break_even(report),
         "native_statistics": statistics,
         "levels": level_rows,
         "checkpoint_memory": [

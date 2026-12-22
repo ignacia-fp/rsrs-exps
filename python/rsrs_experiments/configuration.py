@@ -29,6 +29,13 @@ CATALOGS: dict[str, dict[int, Choice]] = {
         5: Choice("bempp_cl_helmholtz_combined", "Bempp-cl combined Helmholtz"),
         6: Choice("bempp_rs_laplace_single_layer", "Bempp-rs Laplace single layer"),
         7: Choice("laplace_particle_fmm", "KiFMM Laplace particle operator"),
+        8: Choice("regularized_helmholtz_fmm", "regularised Helmholtz particles, selected native backend"),
+        9: Choice("bempp_cl_helmholtz_combined_optimized", "fused DP0 CFIE, selected native backend"),
+        10: Choice("regularized_laplace_fmm", "regularised Laplace particles, selected native backend"),
+    },
+    "fmm_backend": {
+        0: Choice("kifmm", "optimised KiFMM (default remains unchanged)"),
+        1: Choice("tetraleaf", "experimental Tetraleaf CPU bridge"),
     },
     "symmetry": {
         0: Choice("NoSymm", "general nonsymmetric"),
@@ -39,6 +46,7 @@ CATALOGS: dict[str, dict[int, Choice]] = {
         0: Choice("auto", "infer from the operator"),
         1: Choice("symmetric", "generate Y only"),
         2: Choice("nonsymmetric", "generate Y and Z"),
+        3: Choice("hermitian", "generate Y only for a Hermitian operator"),
     },
     "test_distribution": {
         0: Choice("auto", "Gaussian for real operators; circular complex Gaussian for complex operators"),
@@ -115,6 +123,8 @@ DEFAULTS: dict[str, Any] = {
         "RAYON_NUM_THREADS": None,
     },
     "execution": {
+        "factor_snapshot_format": "json",
+        "apply_commit_policy": "serial",
         "factorization_blas_threads": 1,
         "factorization_openmp_threads": 1,
         "rsrs_apply_blas_threads": 1,
@@ -124,6 +134,8 @@ DEFAULTS: dict[str, Any] = {
     },
     "operator": 0,
     "operator_parameters": {"cells_per_axis": 8},
+    # Optional shorthand; per-operator parameters override this bundle choice.
+    "fmm_backend": None,
     # Used only to resolve an omitted fixed-rank leaf size. BIEGrid operators
     # are inferred as ``square``; mesh-backed operators should state whether
     # their degrees of freedom form a surface or a volume.
@@ -206,6 +218,7 @@ DEFAULTS: dict[str, Any] = {
         "adaptive_workspace": None,
         "tile_scheduling_policy": "parallelism_first",
         "reuse_worker_workspaces": True,
+        "ram_workspace_policy": "compact",
         "near_pivot_shift": 0.0,
         "diagonal_pivot_shift": 0.0,
         "io": {},
@@ -214,6 +227,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "diagnostics": {
         "error_probes": 30,
+        "error_batch_size": 6,
         "error_seed": 1701,
         "spectral": {
             "enabled": True,
@@ -406,6 +420,18 @@ def compile_case(values: Mapping[str, Any], *, name: str = "case") -> dict[str, 
                 "operator_type": sampling_type,
                 "parameters": parameters,
             }
+    if case['fmm_backend'] is not None:
+        backend = _choice('fmm_backend', case['fmm_backend'])
+        supported = {'laplace_particle_fmm', 'helmholtz_particle_fmm',
+            'regularized_laplace_fmm', 'regularized_helmholtz_fmm',
+            'regularized_laplace_kifmm', 'regularized_helmholtz_kifmm',
+            'bempp_cl_laplace_single_layer', 'bempp_cl_helmholtz_combined',
+            'bempp_cl_helmholtz_combined_optimized'}
+        for spec in (operator_spec, sampling_operator_spec):
+            if spec['operator_type'] not in supported:
+                raise ValueError('fmm_backend requires a supported point or Bempp-cl operator')
+            spec['parameters'] = dict(spec.get('parameters', {}))
+            spec['parameters'].setdefault('fmm_backend', backend)
     rsrs = dict(case["rsrs"])
     for key, catalog in (
         ("symmetry", "symmetry"),

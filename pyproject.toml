@@ -12,11 +12,12 @@ dependencies = [
     "scipy>=1.11,<2",
     "h5py>=3.10,<4",
     "threadpoolctl>=3.5,<4",
-    "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@3239d5143459b33c5b97c1683a9ce0b0880da4e1#subdirectory=bindings/python",
-    "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@45c9e758d7210ce4ca937c7854113cdc38050197",
+    "bempp-rsrs @ git+https://github.com/bempp/rsrs.git@fbb6ab3284cbf9d28d62cb7f869a026d5dd43227#subdirectory=bindings/python",
+    "so-kernels[backends] @ git+https://github.com/ignacia-fp/so-kernels.git@66bcec94c33c49818e6b5eee076e194bc9894c47",
 ]
 
 [project.optional-dependencies]
+tetraleaf = ["so-kernels[backends,tetraleaf] @ git+https://github.com/ignacia-fp/so-kernels.git@66bcec94c33c49818e6b5eee076e194bc9894c47"]
 plot = ["matplotlib>=3.8,<4", "meshio>=5.3,<6"]
 legacy-cache = []
 dev = ["pytest>=8,<10"]

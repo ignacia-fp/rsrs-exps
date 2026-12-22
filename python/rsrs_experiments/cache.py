@@ -287,6 +287,15 @@ def test_rows(
     return np.asarray(values, dtype=dtype)
 
 
+def _z_mode(manifest: dict) -> str:
+    convention = manifest.get("test_generator", {}).get("z_convention", "transpose")
+    if convention == "conjugate_transpose":
+        return "adjoint"
+    if convention not in {"transpose", "adjoint"}:
+        raise ValueError(f"unknown Z sketch convention {convention!r}")
+    return convention
+
+
 @dataclass(frozen=True)
 class SampleCache:
     path: Path
@@ -413,34 +422,13 @@ class SampleCache:
     def sample_bundle(self, *, max_rows: int | None = None):
         from bempp_rsrs import SampleBundle
 
-        legacy = self.legacy_directory
-        if legacy is not None and not (self.path / "manifest.json").is_file():
-            values = self.arrays(max_rows=max_rows)
-            bundle = SampleBundle(
-                values["y_test"], values["y_sketch"],
-                values.get("z_test"), values.get("z_sketch"),
-            )
-            if bundle.z_test is None or not np.iscomplexobj(bundle.y_test):
-                return bundle
-            # Historical Rust caches store the Trans sketch family in RSRS's
-            # internal representation: conj(Omega_z)^T and
-            # conj(A^T Omega_z)^T.  The Python/native API accepts the natural
-            # algebraic-transpose pair and performs that conjugation itself.
-            # Convert exactly once at the legacy-cache boundary.
-            return SampleBundle(
-                bundle.y_test,
-                bundle.y_sketch,
-                np.conjugate(bundle.z_test),
-                np.conjugate(bundle.z_sketch),
-            )
-
+        manifest = self.manifest
         values = self.arrays(max_rows=max_rows)
-        return SampleBundle(
-            values["y_test"],
-            values["y_sketch"],
-            values.get("z_test"),
-            values.get("z_sketch"),
-        )
+        z_test, z_sketch = values.get("z_test"), values.get("z_sketch")
+        if z_test is not None and manifest.get("format") == "legacy_multipart_hdf5":
+            # Legacy Trans files conjugated both rows on write.
+            z_test, z_sketch = z_test.conj(), z_sketch.conj()
+        return SampleBundle(values["y_test"], values["y_sketch"], z_test, z_sketch, _z_mode(manifest))
 
     def sketch_inputs(self, *, max_rows: int | None = None) -> dict[str, Any]:
         """Return only the stored sketches and deterministic test recipes.
@@ -463,10 +451,17 @@ class SampleCache:
         return {
             "y_sketch": values["y_sketch"],
             "z_sketch": values.get("z_sketch"),
+            "recipe": {
+                "distribution": normalize_test_distribution(
+                    generator.get("distribution", "auto"), manifest["dtype"],
+                    generator_version=int(generator.get("version", 1)),
+                ),
+                "generator_version": int(generator.get("version", 1)),
+                "sparse_inverse_density": int(generator.get("sparse_inverse_density", 8)),
+            },
             "y_seed": int(generator.get("seed", manifest.get("seed", 0))),
             "z_seed": int(generator.get("seed", manifest.get("seed", 0))),
-            "z_adjoint": str(generator.get("z_convention", "transpose")).lower()
-            in {"adjoint", "conjugate_transpose"},
+            "z_adjoint": _z_mode(manifest) == "adjoint",
         }
 
     def iter_chunks(self) -> Iterator[tuple[Path, dict[str, np.ndarray]]]:
@@ -591,23 +586,18 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
     if missing:
         raise ValueError(f"cache is missing sketch families: {missing}")
     dtype = np.dtype(manifest["dtype"])
-    scalar_kind = "complex64" if dtype == np.dtype("complex64") else (
-        "complex64" if dtype == np.dtype("complex128") else "real64"
-    )
+    scalar_kind = "complex64" if dtype.kind == "c" else "real64"
     # The native schema currently stores f64/complex128 HDF5 caches.  Keep the
     # guard explicit rather than silently down-casting a user's samples.
     if dtype not in {np.dtype("float64"), np.dtype("complex128")}:
         raise ValueError("canonical HDF5 handoff currently supports float64 and complex128")
     generator = dict(manifest.get("test_generator", {}))
-    distribution = str(generator.get("distribution", "gaussian")).lower()
-    if distribution == "auto":
-        distribution = "circular_complex_gaussian" if np.issubdtype(dtype, np.complexfloating) else "gaussian"
-    distribution = {
-        "circular_complex_gaussian": "circular_complex_gaussian",
-        "complex_sparse_jl": "complex_sparse_jl",
-        "sparse_jl": "sparse_jl",
-        "srht": "srht",
-    }.get(distribution, "gaussian")
+    if generator.get("type") != "rsrs_counter_based":
+        raise ValueError("HDF5 export requires the original canonical test generator recipe")
+    distribution = normalize_test_distribution(
+        generator.get("distribution", "auto"), dtype,
+        generator_version=int(generator.get("version", 2)),
+    )
     family_generator = lambda family: {
         "version": int(generator.get("version", 2)),
         "seed": int(generator.get("seed", manifest.get("seed", 0))),
@@ -646,7 +636,7 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
             "columns": int(manifest["dimension"]),
             "generator": family_generator("z"),
         } if manifest.get("has_z") else None),
-        "z_mode": "transpose" if manifest.get("has_z") else None,
+        "z_mode": _z_mode(manifest) if manifest.get("has_z") else None,
         "operator_fingerprint": list(hashlib.sha256(
             str(manifest.get("fingerprint", "")).encode("utf8")
         ).digest()),
@@ -658,6 +648,9 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
     # Keep HDF5 chunks bounded independently of the operator width.  A fixed
     # 64-row chunk would be hundreds of MiB for the 200k-DOF cases.
     chunk_rows = max(1, min(rows, (8 * 1024 * 1024) // max(8 * columns, 1)))
+    # Sequential export writes whole row slabs. Native factorization reads
+    # narrow DOF panels, so keep their HDF5 chunks independent of total width.
+    chunk_shape = (min(30, chunk_rows), min(256, columns))
     with TemporaryDirectory(dir=path.parent) as staging:
         staged_path = Path(staging) / path.name
         digests = {}
@@ -673,7 +666,7 @@ def export_hdf5_cache(cache: SampleCache, *, remove_arrays: bool = True) -> Path
                     continue
                 group = sketches.create_group(family)
                 real = group.create_dataset("real", shape=(rows, columns), dtype=np.float64,
-                                            chunks=(chunk_rows, columns))
+                                            chunks=chunk_shape)
                 imag = None
                 if dtype.kind == "c":
                     imag = group.create_dataset("imag", shape=real.shape, dtype=real.dtype, chunks=real.chunks)

@@ -23,6 +23,7 @@ from .cache import SampleCache, export_hdf5_cache
 from .catalog import default_catalog_path, update_catalog
 from .sampling import ParallelSamplingConfig, sample_operator
 from .timing import build_timing_report, gmres_solve_comparison
+from .ram_timing import build_ram_break_even, validate_ram_costs
 
 
 @contextmanager
@@ -42,7 +43,8 @@ def _native_runtime_logging(enabled: bool):
 
 
 @contextmanager
-def _native_checkpointing(path: str | os.PathLike[str] | None, case: str | None):
+def _native_checkpointing(path: str | os.PathLike[str] | None, case: str | None,
+                          *, profile_memory: bool = False):
     """Pass optional level-boundary checkpoint settings to native RSRS."""
 
     # The public Python option is a directory.  Native RSRS receives the
@@ -56,8 +58,9 @@ def _native_checkpointing(path: str | os.PathLike[str] | None, case: str | None)
     keys = {
         "RSRS_CHECKPOINT_PATH": None if native_path is None else str(native_path),
         "RSRS_CHECKPOINT_CASE": case,
-        # Memory points are only sampled when checkpointing is requested.
-        "RSRS_PROFILE_MEMORY": "1" if path is not None else None,
+        # Final-only snapshots can retain RSS measurements without writing
+        # per-level factor files or mutable workspace checkpoints.
+        "RSRS_PROFILE_MEMORY": "1" if path is not None or profile_memory else None,
     }
     previous = {key: os.environ.get(key) for key in keys}
     try:
@@ -280,7 +283,7 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
             "tree": {"maximum_depth": maximum_depth, "leaf_size": leaf_size, "minimum_level": minimum_level},
             "sampling": {
                 "minimum_rows": int(value.get("min_num_samples", 0)),
-                "oversampling": int(value.get("oversampling", 8)),
+                "oversampling": value.get("oversampling", 8),
                 "diagonal_oversampling": int(value.get("oversampling_diag_blocks", 16)),
                 "fixed_rank_mode": str(sampling_mode).lower(),
                 "fail_if_insufficient": bool(value.get("fail_if_insufficient", True)),
@@ -295,6 +298,7 @@ def _native_rsrs_configuration(raw: Mapping[str, Any]) -> tuple[dict[str, Any], 
                 "maximum_batch_workspace_fraction": value.get("maximum_batch_workspace_fraction", tree_value.get("maximum_batch_workspace_fraction")),
                 "tile_scheduling_policy": value.get("tile_scheduling_policy", tree_value.get("tile_scheduling_policy", "parallelism_first")),
                 "reuse_worker_workspaces": bool(value.get("reuse_worker_workspaces", True)),
+                "ram_workspace_policy": str(value.get("ram_workspace_policy", "compact")),
             },
             "threads": {"rayon_threads": factorization_threads, "blas_threads": 1, "rayon_threads_by_level": value.get("rayon_threads_by_level", thread_value.get("rayon_threads_by_level"))},
             "rank": rank_selection,
@@ -404,6 +408,60 @@ def _historical_time_stats(report: Mapping[str, Any]) -> dict[str, Any] | None:
         if total is not None else None
     )
     payload["report_completeness"] = "complete" if stats else "legacy_binding_partial"
+    if not stats and rsrs.get("levels"):
+        # Native reports use seconds; historical JSON uses milliseconds.
+        # Preserve wall timers and summed worker timers as separate quantities.
+        levels = list(rsrs["levels"])
+        batches = list(rsrs.get("batches", []))
+        dimension = payload["dim"]
+        payload["max_level"] = max(level["level"] for level in levels)
+        payload["level_effort"] = [{
+            "level": level["level"],
+            "time": round(float(level["elapsed_seconds"]) * 1000),
+            "num_boxes": level["boxes"], "num_batches": level["batches"],
+            "effective_dofs": level["active_dofs_before"] - level["active_dofs_after"],
+            "residual_len": dimension - level["active_dofs_after"],
+            "sketch_len": None,  # Legacy's local sketch-index count is not retained.
+            "active_dofs_before": level["active_dofs_before"],
+            "active_dofs_after": level["active_dofs_after"],
+            "sample_rows": level["maximum_sample_rows_used"],
+        } for level in levels]
+        def worker_sum(level, key):
+            values = [float(batch[key]) for batch in batches
+                      if batch["level"] == level and key in batch]
+            return round(sum(values) * 1000) if values else None
+        payload["id_times"] = [{
+            "id": worker_sum(level["level"], "id_worker_seconds"),
+            "nullification": worker_sum(level["level"], "nullification_worker_seconds"),
+        } for level in levels]
+        payload["update_times"] = [{
+            "id": worker_sum(level["level"], "id_update_seconds"),
+            "lu": worker_sum(level["level"], "lu_update_seconds"),
+        } for level in levels]
+        payload["native_loading_time_seconds"] = rsrs.get("loading_seconds")
+        if "total_seconds" in rsrs:
+            payload["total_elapsed_time_wo_sampling"] = round(float(rsrs["total_seconds"]) * 1000)
+            payload["sample_loading_time"] = round(float(rsrs.get("loading_seconds", 0.0)) * 1000)
+            payload["total_elapsed_time"] = payload["total_elapsed_time_wo_sampling"] + payload["sample_loading_time"]
+        payload["total_time_scope"] = "native_call_only_excludes_python_cache_read_and_test_generation"
+        payload["max_sample_buffer_bytes"] = rsrs.get("sample_buffer_bytes")
+        payload["max_factor_bytes"] = rsrs.get("factor_memory", {}).get("total_bytes")
+        payload["sample_cache_read_time_seconds"] = timings.get("sample_cache_read")
+        payload["native_total_time_seconds"] = rsrs.get("total_seconds")
+        payload["numerical_factorization_time_seconds"] = rsrs.get("factorization_seconds")
+        for name in ("workspace_read", "workspace_write", "workspace_compaction", "checkpoint"):
+            payload[name + "_time_seconds"] = rsrs.get(name + "_seconds")
+        payload["final_factor_save_time_seconds"] = timings.get("factor_snapshot_write")
+        payload["native_call_time_seconds"] = timings.get("native_factorization_call")
+        payload["planning_time_seconds"] = timings.get("planning")
+        payload["level_time_scope"] = "wall_seconds_including_workspace_work_before_level_checkpoint"
+        payload["ram_workspace_policy"] = rsrs.get("ram_workspace_policy")
+        for key in ("ram_compaction_seconds", "row_activation_seconds", "row_replay_seconds",
+                    "numerical_seconds_excluding_memory_management"):
+            payload[key] = rsrs.get(key)
+        payload["native_levels"] = levels
+        payload["worker_time_scope"] = "summed_worker_times_not_wall_time"
+        payload["report_completeness"] = "native_level_compatibility"
     return payload
 
 
@@ -457,6 +515,14 @@ def _process_environment_for_rsrs(
     process_environment["OMP_NUM_THREADS"] = str(
         int(dict(execution).get("factorization_openmp_threads", 1))
     )
+    snapshot_format = str(dict(execution).get('factor_snapshot_format', 'json'))
+    if snapshot_format not in {'json', 'segments'}:
+        raise ValueError('execution.factor_snapshot_format must be json or segments')
+    process_environment['RSRS_CHECKPOINT_FORMAT'] = snapshot_format
+    commit_policy = str(dict(execution).get('apply_commit_policy', 'serial'))
+    if commit_policy not in {'serial', 'auto', 'planned'}:
+        raise ValueError('execution.apply_commit_policy must be serial, auto or planned')
+    process_environment['RSRS_EXPERIMENT_APPLY_COMMIT'] = commit_policy
     return process_environment
 
 
@@ -697,6 +763,7 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
             "execution",
             "assembly",
             "timing_report",
+            "timings_seconds",
         )
         if key in report
     }
@@ -712,6 +779,40 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
         write_json(output / "errors_report.json", error_report)
         print(f"[report] errors={output / 'errors_report.json'}", flush=True)
     if "rsrs" in report:
+        levels = list(report["rsrs"].get("levels", []))
+        write_json(output / "level_timing_report.json", {
+            "schema_version": 1,
+            "timings_seconds": dict(report.get("timings_seconds", {})),
+            "native_summary": {key: report["rsrs"].get(key) for key in (
+                "ram_workspace_policy", "total_seconds", "factorization_seconds",
+                "numerical_seconds_excluding_memory_management", "loading_seconds",
+                "workspace_read_seconds", "workspace_write_seconds", "workspace_compaction_seconds",
+                "checkpoint_seconds", "ram_compaction_seconds", "row_activation_seconds", "row_replay_seconds",
+                "peak_resident_memory_bytes", "sample_buffer_bytes")},
+            "levels": levels,
+            "timer_scopes": {
+                "level_elapsed": "wall before publication of the level checkpoint",
+                "numerical": "wall excluding workspace I/O, RAM compaction and activation bookkeeping; includes mathematical replay and planning",
+                "row_activation": "bookkeeping only; mathematical replay is separate",
+                "peak_rss": "process high-water mark, cumulative through each level",
+                "worker_times": "batch worker sums overlap in parallel; do not add to wall time",
+            },
+        })
+        import csv
+        import io
+        fields = ("level", "active_dofs_before", "active_dofs_after", "active_sample_rows",
+                  "maximum_sample_rows_used", "elapsed_seconds", "numerical_seconds",
+                  "elapsed_without_row_activation_seconds", "row_activation_seconds", "row_replay_seconds",
+                  "ram_compaction_seconds", "workspace_read_seconds", "workspace_write_seconds",
+                  "workspace_compaction_seconds", "checkpoint_seconds", "resident_memory_before_bytes",
+                  "resident_memory_bytes", "peak_resident_memory_bytes", "sample_resident_bytes")
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(levels)
+        temporary_csv = output / ".level_timing.csv.tmp"
+        temporary_csv.write_text(stream.getvalue())
+        temporary_csv.replace(output / "level_timing.csv")
         factorization_report = {
             **common,
             "factorization_seconds": report.get("timings_seconds", {}).get(
@@ -743,26 +844,38 @@ def _write_report_files(output: Path, report: Mapping[str, Any]) -> None:
 
 
 _MEMORY_OPTIONS = {
+    "ram_workspace_policy",
     "workspace_memory_bytes", "workspace_block_columns", "adaptive_workspace",
     "snapshot_tile_columns", "maximum_batch_workspace_bytes", "maximum_batch_workspace_gib",
     "maximum_batch_workspace_fraction", "tile_scheduling_policy", "reuse_worker_workspaces",
 }
 
 
+def _sampling_symmetry_for_rsrs(requested, native_symmetry):
+    """The declared factorisation algebra determines required sketch families."""
+    if requested != 'auto':
+        return requested
+    return {'general':'nonsymmetric', 'symmetric':'symmetric',
+            'hermitian':'hermitian'}[native_symmetry]
+
+
 def _without_workspace_settings(definition):
     """Remove only storage and scheduling options, including native schema spellings."""
     from copy import deepcopy
     scientific = deepcopy(definition)
+    scientific.get("diagnostics", {}).pop("error_batch_size", None)
+    scientific.get("diagnostics", {}).pop("target_condition", None)
     execution = scientific.get("execution", {})
     for key in ("working_directory", "sample_handoff", "checkpoint_retention", "checkpoint_resume",
-                "workspace_memory_bytes", "workspace_block_columns"):
+                "workspace_memory_bytes", "workspace_block_columns", "factorization_only", "profile_memory",
+                "factor_snapshot_format", "apply_commit_policy"):
         execution.pop(key, None)
     rsrs = scientific.get("rsrs", {})
     for section in (rsrs, rsrs.get("sampling", {}), rsrs.get("tree", {})):
         for key in _MEMORY_OPTIONS:
             section.pop(key, None)
     # Empty optional sections are equivalent to omitted sections.
-    for key in ("execution", "rsrs"):
+    for key in ("execution", "rsrs", "diagnostics"):
         if not scientific.get(key):
             scientific.pop(key, None)
     return scientific
@@ -789,7 +902,7 @@ def _write_case_definition(output: Path, definition: Mapping[str, Any], *, resum
             temporary = override.with_suffix(".tmp")
             temporary.write_text(json.dumps(dict(case_fingerprint=fingerprint,
                 requested_utc=datetime.now(timezone.utc).isoformat(), execution=definition.get("execution", {}),
-                rsrs=definition.get("rsrs", {})), indent=2) + "\n")
+                rsrs=definition.get("rsrs", {}), diagnostics=definition.get("diagnostics", {})), indent=2) + "\n")
             temporary.replace(override)
             print(f"[resume] compatible workspace changes recorded in {override}", flush=True)
             return fingerprint
@@ -1112,6 +1225,7 @@ def _load_shared_unpreconditioned_solves(source: Path) -> list[dict[str, Any]] |
 
 
 MAX_OPERATOR_COLUMNS = 30
+DEFAULT_ERROR_BATCH_SIZE = 6
 
 
 def _operator_column_limit() -> int:
@@ -1121,19 +1235,20 @@ def _operator_column_limit() -> int:
     return min(width, MAX_OPERATOR_COLUMNS)
 
 
-def _chunked_matrix_call(method, values: np.ndarray) -> np.ndarray:
+def _chunked_matrix_call(method, values: np.ndarray, width: int | None = None) -> np.ndarray:
     """Apply a matrix method without giving a backend more than 30 RHS."""
 
-    width = _operator_column_limit()
+    width = _operator_column_limit() if width is None else width
     if values.ndim != 2 or values.shape[1] <= width:
         return np.asarray(method(values))
-    return np.concatenate(
-        [
-            np.asarray(method(values[:, start : start + width]))
-            for start in range(0, values.shape[1], width)
-        ],
-        axis=1,
-    )
+    first = np.asarray(method(values[:, :width]))
+    result = np.empty((first.shape[0], values.shape[1]), dtype=first.dtype, order="F")
+    result[:, :width] = first
+    del first
+    for start in range(width, values.shape[1], width):
+        columns = slice(start, start + width)
+        result[:, columns] = method(values[:, columns])
+    return result
 
 
 def _apply(operator: Any, values: np.ndarray) -> np.ndarray:
@@ -1151,7 +1266,7 @@ def _progress_apply(
     values: np.ndarray,
     *,
     label: str,
-    batch_size: int = 10,
+    batch_size: int = DEFAULT_ERROR_BATCH_SIZE,
 ) -> np.ndarray:
     """Apply a block while reporting progress through expensive RHS columns."""
 
@@ -1227,12 +1342,9 @@ def _column_max_relative(actual: np.ndarray, expected: np.ndarray) -> float:
     return float(np.max(numerator / denominator))
 
 
-def _adjoint_consistency(forward, adjoint, probes: np.ndarray) -> float:
+def _adjoint_consistency(forward, adjoint, x: np.ndarray, y: np.ndarray) -> float:
     """Return max |<x,Fy>-<F*x,y>| relative to either inner product."""
 
-    split = probes.shape[1] // 2
-    x = probes[:, :split]
-    y = probes[:, split : 2 * split]
     fy = np.asarray(forward(y))
     f_star_x = np.asarray(adjoint(x))
     lhs = np.sum(np.conjugate(x) * fy, axis=0)
@@ -1556,18 +1668,47 @@ def _diagnostic_cost_estimate(
     }
 
 
+def _gaussian_probe_matrices(rng, dimension, columns, dtype, count):
+    """Preserve the seeded row-major draw order using bounded RNG scratch."""
+    matrices = [np.empty((dimension, columns), dtype=dtype) for _ in range(count)]
+    rows = max(1, (1 << 20) // (8 * columns))
+    parts = ("real", "imag") if np.issubdtype(dtype, np.complexfloating) else ("real",)
+    for part in parts:
+        for matrix in matrices:
+            destination = getattr(matrix, part)
+            for start in range(0, dimension, rows):
+                block = destination[start:start + rows]
+                block[:] = rng.standard_normal(block.shape)
+    return matrices
+
+
 def _errors(
     operator: Any,
     factors: Any,
     *,
     seed: int,
     probes: int,
+    batch_size: int | None = None,
     spectral_options: Mapping[str, Any] | None = None,
     historical_options: Mapping[str, Any] | None = None,
     stages=None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     dimension = int(operator.shape[0])
     dtype = np.dtype(getattr(operator, "dtype", factors.dtype))
+    width = _operator_column_limit()
+    if batch_size is not None:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("error_batch_size must be a positive integer")
+        width = min(width, batch_size)
+    else:
+        width = min(width, DEFAULT_ERROR_BATCH_SIZE)
+    if probes < 1:
+        raise ValueError("error_probes must be positive")
+    print(
+        f"[errors] probes={probes} batch_size={width} "
+        f"batches={(probes + width - 1) // width} seed={seed}",
+        flush=True,
+    )
     step_timings: dict[str, float] = {}
 
     def begin_step(name: str) -> float:
@@ -1600,34 +1741,45 @@ def _errors(
     if prior is None:
         probe_started = begin_step("frobenius_probes")
         rng = np.random.default_rng(seed)
-        test = rng.standard_normal((dimension, probes)).astype(dtype)
-        rhs = rng.standard_normal((dimension, probes)).astype(dtype)
-        if np.issubdtype(dtype, np.complexfloating):
-            test += 1j * rng.standard_normal(test.shape)
-            rhs += 1j * rng.standard_normal(rhs.shape)
-
-        true_apply = _progress_apply(
-            operator, test, label="frobenius_target_apply"
-        )
-        approximate_apply = factors.matmat(test)
-        approximate_solution = factors.inverse_matmat(rhs)
-        inverse_image = _progress_apply(
-            operator, approximate_solution, label="frobenius_inverse_residual"
-        )
-        # Each complex entry has independent unit-variance real and imaginary parts.
+        test, rhs = _gaussian_probe_matrices(rng, dimension, probes, dtype, 2)
+        approximate_solution = np.empty_like(rhs) if exact_dense else None
+        target_norm = rhs_norm = factor_error = residual_norm = 0.0
+        for start in range(0, probes, width):
+            stop = min(start + width, probes)
+            block = slice(start, stop)
+            batch_started = time.perf_counter()
+            print(
+                f"[errors][frobenius] batch={start // width + 1}/{(probes + width - 1) // width} "
+                f"probes={start + 1}–{stop}/{probes} rhs={stop - start} starting",
+                flush=True,
+            )
+            reference = _apply(operator, test[:, block])
+            target_norm = np.hypot(target_norm, np.linalg.norm(reference))
+            factor_error = np.hypot(factor_error, np.linalg.norm(factors.matmat(test[:, block]) - reference))
+            del reference
+            solution = factors.inverse_matmat(rhs[:, block])
+            if exact_dense:
+                approximate_solution[:, block] = solution
+            residual = _apply(operator, solution) - rhs[:, block]
+            residual_norm = np.hypot(residual_norm, np.linalg.norm(residual))
+            rhs_norm = np.hypot(rhs_norm, np.linalg.norm(rhs[:, block]))
+            del solution, residual
+            elapsed = time.perf_counter() - probe_started
+            eta = elapsed * (probes - stop) / stop
+            print(
+                f"[errors][frobenius] batch={start // width + 1}/{(probes + width - 1) // width} "
+                f"probes={stop}/{probes} complete seconds={time.perf_counter() - batch_started:.3f} "
+                f"elapsed={elapsed:.3f}s eta={eta:.3f}s",
+                flush=True,
+            )
         variance = 2 if np.issubdtype(dtype, np.complexfloating) else 1
-        probe_scale = np.sqrt(max(probes, 1) * variance)
+        probe_scale = np.sqrt(probes * variance)
         metrics = {
-            "probe_apply_relative_fro": _relerr(approximate_apply, true_apply, "fro"),
-            "inverse_residual_relative_fro": _relerr(inverse_image, rhs, "fro"),
-            "norm_a_fro_estimate": float(np.linalg.norm(true_apply, ord="fro") / probe_scale),
-            "norm_factor_error_fro_estimate": float(
-                np.linalg.norm(approximate_apply - true_apply, ord="fro") / probe_scale
-            ),
-            "inverse_residual_fro_estimate": float(
-                np.linalg.norm(inverse_image - rhs, ord="fro")
-                / probe_scale
-            ),
+            "probe_apply_relative_fro": float(factor_error / max(target_norm, np.finfo(float).tiny)),
+            "inverse_residual_relative_fro": float(residual_norm / max(rhs_norm, np.finfo(float).tiny)),
+            "norm_a_fro_estimate": float(target_norm / probe_scale),
+            "norm_factor_error_fro_estimate": float(factor_error / probe_scale),
+            "inverse_residual_fro_estimate": float(residual_norm / probe_scale),
         }
         metrics["norm_a_fro"] = metrics["norm_a_fro_estimate"]
         metrics["norm_apply_fro"] = metrics["norm_factor_error_fro_estimate"]
@@ -1640,7 +1792,7 @@ def _errors(
             "inverse_residual_fro_estimate",
         ):
             emit_result(name, metrics[name])
-        del test, true_apply, inverse_image, approximate_apply
+        del test
         if not exact_dense:
             del approximate_solution, rhs
         end_step("frobenius_probes", probe_started)
@@ -1672,40 +1824,24 @@ def _errors(
         adjoint_started = begin_step("adjoint_consistency")
         adjoint_width = 8
         adjoint_rng = np.random.default_rng(historical_seed + 1)
-        adjoint_test = adjoint_rng.standard_normal((dimension, 2 * adjoint_width)).astype(dtype)
-        if np.issubdtype(dtype, np.complexfloating):
-            adjoint_test += 1j * adjoint_rng.standard_normal(adjoint_test.shape)
+        (adjoint_test,) = _gaussian_probe_matrices(adjoint_rng, dimension, 2 * adjoint_width, dtype, 1)
         factor_adjoint = lambda x: factors.apply(x, conjugate=True)
         inverse_adjoint = lambda x: factors.apply(x, conjugate=True, inverse=True)
-        metrics["adjoint_consistency_error"] = emit_result(
-            "adjoint_consistency_error",
-            timed_operation(
-                "rsrs_adjoint_consistency",
-                lambda: _adjoint_consistency(
-                    factors.matmat, factor_adjoint, adjoint_test
-                ),
-            ),
-        )
-        metrics["adjoint_consistency_error_inv"] = emit_result(
-            "adjoint_consistency_error_inv",
-            timed_operation(
-                "rsrs_inverse_adjoint_consistency",
-                lambda: _adjoint_consistency(
-                    factors.inverse_matmat, inverse_adjoint, adjoint_test
-                ),
-            ),
-        )
-        self_test = adjoint_test[:, :adjoint_width]
-        self_forward = timed_operation(
-            "rsrs_forward_for_self_adjoint_check", lambda: factors.matmat(self_test)
-        )
-        self_adjoint = timed_operation(
-            "rsrs_adjoint_for_self_adjoint_check", lambda: factor_adjoint(self_test)
-        )
-        metrics["self_adjoint_apply_error"] = emit_result(
-            "self_adjoint_apply_error",
-            _column_max_relative(self_adjoint, self_forward),
-        )
+        forward_error = inverse_error = self_error = 0.0
+        for start in range(0, adjoint_width, width):
+            stop = min(start + width, adjoint_width)
+            x = adjoint_test[:, start:stop]
+            y = adjoint_test[:, adjoint_width + start:adjoint_width + stop]
+            forward_error = np.maximum(forward_error, _adjoint_consistency(factors.matmat, factor_adjoint, x, y))
+            inverse_error = np.maximum(inverse_error, _adjoint_consistency(factors.inverse_matmat, inverse_adjoint, x, y))
+            self_error = np.maximum(self_error, _column_max_relative(factor_adjoint(x), factors.matmat(x)))
+        del x, y, adjoint_test
+        for name, value in (
+            ("adjoint_consistency_error", forward_error),
+            ("adjoint_consistency_error_inv", inverse_error),
+            ("self_adjoint_apply_error", self_error),
+        ):
+            metrics[name] = emit_result(name, value)
         end_step("adjoint_consistency", adjoint_started)
 
         if stages:
@@ -1749,8 +1885,8 @@ def _errors(
         dense_started = begin_step("exact_dense_spectral_errors")
         dense = np.asarray(dense_builder())
         identity = np.eye(dimension, dtype=dtype)
-        approximate_dense = factors.matmat(identity)
-        approximate_inverse = factors.inverse_matmat(identity)
+        approximate_dense = _chunked_matrix_call(factors.matmat, identity, width)
+        approximate_inverse = _chunked_matrix_call(factors.inverse_matmat, identity, width)
         exact_solution = np.linalg.solve(dense, rhs)
         norm_a = float(np.linalg.norm(dense, ord=2))
         factor_error = approximate_dense - dense
@@ -1844,6 +1980,9 @@ def _errors(
         }
         if enabled:
             def estimate(name, forward, adjoint, offset):
+                unbatched_forward, unbatched_adjoint = forward, adjoint
+                forward = lambda x: _chunked_matrix_call(unbatched_forward, x, width)
+                adjoint = lambda x: _chunked_matrix_call(unbatched_adjoint, x, width)
                 key = "spectral_" + name
                 prior = stages.load(key) if stages else None
                 if prior is not None:
@@ -1956,6 +2095,10 @@ def _errors(
                 emit_result(name, metrics[name])
     if "condition_rsrs_estimate_2" in metrics:
         metrics["cond_rsrs_estimate"] = metrics["condition_rsrs_estimate_2"]
+    estimator_report["error_probes"] = probes
+    estimator_report["error_seed"] = seed
+    estimator_report["frobenius_batches"] = (probes + width - 1) // width
+    estimator_report["error_batch_size"] = width
     estimator_report["frobenius_probe_covariance_normalized"] = True
     estimator_report["step_timings_seconds"] = step_timings
     return metrics, estimator_report
@@ -1967,6 +2110,7 @@ def run_rsrs(
     *,
     output: Path,
     error_probes: int = 30,
+    error_batch_size: int | None = None,
     error_seed: int = 1701,
     points: np.ndarray | Path | None = None,
     gmres_options: Mapping[str, Any] | None = None,
@@ -1995,7 +2139,6 @@ def run_rsrs(
         RsrsSessionC64,
         RsrsSessionF32,
         RsrsSessionF64,
-        SampleBundle,
     )
     from so_kernels import create_operator
 
@@ -2054,7 +2197,9 @@ def run_rsrs(
             key: value for key, value in native_session_options["tree"].items()
             if key not in {"planner_backend", "backend"}
         }
+    planning_started = time.perf_counter()
     session = session_type(points, json.dumps(native_session_options))
+    planning_seconds = time.perf_counter() - planning_started
     available_sample_count = int(manifest["sample_count"])
     if sample_limit is not None:
         sample_limit = int(sample_limit)
@@ -2107,6 +2252,9 @@ def run_rsrs(
         flush=True,
     )
     execution = dict(execution_options or {})
+    factorization_only = execution.pop("factorization_only", False)
+    if not isinstance(factorization_only, bool):
+        raise ValueError("execution.factorization_only must be a boolean")
     sample_handoff_mode = str(execution.pop("sample_handoff", "auto")).lower()
     if sample_handoff_mode not in {"auto", "arrays", "sketches", "hdf5"}:
         raise ValueError("execution.sample_handoff must be auto, arrays, sketches, or hdf5")
@@ -2121,6 +2269,7 @@ def run_rsrs(
             "the hdf5-store feature or use execution.sample_handoff=sketches"
         )
     sketch_inputs = None
+    cache_read_started = time.perf_counter()
     if sample_handoff_mode in {"auto", "sketches"}:
         try:
             sketch_inputs = cache.sketch_inputs(max_rows=loaded_sample_count)
@@ -2139,6 +2288,7 @@ def run_rsrs(
     else:
         sample_handoff_mode = "arrays"
         samples = cache.sample_bundle(max_rows=loaded_sample_count)
+    sample_cache_read_seconds = time.perf_counter() - cache_read_started
     # RSRS factorization deliberately uses one BLAS thread.  Rayon owns the
     # parallelism here; BLAS thread counts are process-global on most
     # backends, so calibrated per-factorization values can oversubscribe or
@@ -2175,11 +2325,40 @@ def run_rsrs(
     rsrs_apply_openmp_threads = int(
         execution.pop("rsrs_apply_openmp_threads", 1)
     )
+    apply_commit_policy = execution.pop('apply_commit_policy', 'serial')
+    if apply_commit_policy != 'serial':
+        import bempp_rsrs
+        supported = getattr(bempp_rsrs, 'application_commit_policies', lambda: ['serial'])()
+        if apply_commit_policy not in supported:
+            raise ValueError('application commit policy requires the newer native RSRS build')
+    factor_snapshot_format = execution.pop('factor_snapshot_format', 'json')
+    if factor_snapshot_format == 'segments':
+        import bempp_rsrs
+        supported = getattr(bempp_rsrs, 'factor_snapshot_formats', lambda: ['json'])()
+        if factor_snapshot_format not in supported:
+            raise ValueError('segmented factor snapshots require the newer native RSRS build')
     hdf5_working_directory = execution.pop("working_directory", None)
     hdf5_memory_budget_bytes = execution.pop("workspace_memory_bytes", None)
     hdf5_block_columns = execution.pop("workspace_block_columns", None)
     checkpoint_directory = execution.pop("checkpoint_directory", None)
-    checkpoint_case = execution.pop("checkpoint_case", case_fingerprint or "unidentified")
+    profile_memory = execution.pop("profile_memory", checkpoint_directory is not None)
+    if not isinstance(profile_memory, bool):
+        raise ValueError("execution.profile_memory must be a boolean")
+    factor_case = case_fingerprint
+    if checkpoint_directory is not None and not factor_case:
+        # Direct run_rsrs callers may omit a frozen case. Dimension alone
+        # cannot identify a factor across operators or different ID settings.
+        identity = _without_workspace_settings({"rsrs": native_options})
+        identity.update({
+            "operator": reported_sampling_operator_spec,
+            "cache": str(cache.path.resolve()),
+            "cache_fingerprint": manifest.get("fingerprint"),
+            "recipe": manifest.get("test_generator"),
+            "sample_count": loaded_sample_count, "dtype": dtype.str,
+            "points": hashlib.sha256(np.ascontiguousarray(points, dtype="<f8")).hexdigest(),
+        })
+        factor_case = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    checkpoint_case = execution.pop("checkpoint_case", factor_case or "unidentified")
     checkpoint_resume = bool(execution.pop("checkpoint_resume", True))
     checkpoint_frequency = str(execution.pop("checkpoint_frequency", "level")).lower()
     checkpoint_retention = execution.pop("checkpoint_retention", None)
@@ -2187,8 +2366,8 @@ def run_rsrs(
         checkpoint_retention = int(checkpoint_retention)
         if checkpoint_retention <= 0:
             raise ValueError("checkpoint_retention must be positive or null")
-    if checkpoint_frequency not in {"level"}:
-        raise ValueError("checkpoint_frequency currently supports only 'level'")
+    if checkpoint_frequency not in {"level", "final"}:
+        raise ValueError("checkpoint_frequency must be 'level' or 'final'")
     if checkpoint_directory is not None and hdf5_working_directory is None:
         hdf5_working_directory = str(
             Path(checkpoint_directory).expanduser() / "workspace"
@@ -2234,6 +2413,8 @@ def run_rsrs(
     factorization_only_seconds = None
     factor_snapshot_path = None
     factor_snapshot_restored = False
+    native_factorization_call_seconds = None
+    factor_snapshot_write_seconds = 0.0
     level_resume = None
     runtime_logging = bool(dict(timing_options or {}).get("runtime_logging", True))
     try:
@@ -2241,13 +2422,18 @@ def run_rsrs(
         # BLAS/OpenMP libraries only for this section, then restore their
         # process settings before target-operator errors and GMRES begin.
         with _native_runtime_logging(runtime_logging):
-            with _native_checkpointing(checkpoint_directory, checkpoint_case):
+            with _native_checkpointing(
+                checkpoint_directory if checkpoint_frequency == "level" else None,
+                checkpoint_case,
+                profile_memory=profile_memory,
+            ):
                 with threadpool_limits(
                     limits=factorization_blas_threads, user_api="blas"
                 ), threadpool_limits(
                     limits=factorization_openmp_threads, user_api="openmp"
                 ):
                     handoff_started = time.perf_counter()
+                    native_call_started = time.perf_counter()
                     if checkpoint_directory is not None:
                         factor_snapshot_path = (
                             Path(checkpoint_directory).expanduser() / "factor_snapshot.json"
@@ -2270,12 +2456,15 @@ def run_rsrs(
                                 factor_snapshot_meta_path.read_text()
                             )
                             snapshot_is_compatible = (
-                                metadata.get("case_fingerprint") == case_fingerprint
+                                metadata.get("case_fingerprint") == factor_case
+                                and metadata.get("dtype", dtype.str) == dtype.str
                                 and int(metadata.get("dimension", -1))
                                 == int(session.dimension)
                             )
                         except (OSError, ValueError, TypeError, json.JSONDecodeError):
                             snapshot_is_compatible = False
+                        if snapshot_is_compatible and metadata.get("sha256") != _file_digest(factor_snapshot_path):
+                            raise ValueError(f"factor snapshot checksum mismatch: {factor_snapshot_path}")
                     if (
                         checkpoint_resume
                         and factor_snapshot_path is not None
@@ -2297,6 +2486,7 @@ def run_rsrs(
                             sketch_inputs["z_sketch"],
                             sketch_inputs["z_seed"] if sketch_inputs["z_sketch"] is not None else None,
                             sketch_inputs["z_adjoint"],
+                            **sketch_inputs["recipe"],
                         )
                     elif sample_handoff_mode == "hdf5":
                         resume_current_path = None
@@ -2353,19 +2543,14 @@ def run_rsrs(
                             checkpoint_retention=checkpoint_retention,
                         )
                     else:
-                        factors = session.factorize_bundle(
-                            SampleBundle(
-                                samples.y_test,
-                                samples.y_sketch,
-                                samples.z_test,
-                                samples.z_sketch,
-                            )
-                        )
+                        factors = session.factorize_bundle(samples)
+                    native_factorization_call_seconds = time.perf_counter() - native_call_started
                     if (
                         not factor_snapshot_restored
                         and factor_snapshot_path is not None
                         and hasattr(factors, "save_snapshot")
                     ):
+                        factor_snapshot_write_started = time.perf_counter()
                         factor_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
                         factors.save_snapshot(factor_snapshot_path)
                         if factor_snapshot_meta_path is not None:
@@ -2373,7 +2558,8 @@ def run_rsrs(
                             temporary_meta.write_text(
                                 json.dumps(
                                     {
-                                        "case_fingerprint": case_fingerprint,
+                                        "case_fingerprint": factor_case,
+                                        "dtype": dtype.str,
                                         "dimension": int(session.dimension),
                                         "sha256": _file_digest(factor_snapshot_path),
                                         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -2388,6 +2574,7 @@ def run_rsrs(
                             f"path={factor_snapshot_path}",
                             flush=True,
                         )
+                        factor_snapshot_write_seconds = time.perf_counter() - factor_snapshot_write_started
                     factorization_only_seconds = time.perf_counter() - handoff_started
                     sample_handoff_seconds = factorization_only_seconds
 
@@ -2426,6 +2613,11 @@ def run_rsrs(
         }
         output.mkdir(parents=True, exist_ok=True)
         (output / "rsrs_report.json").write_text(json.dumps(report, indent=2) + "\n")
+        attempts = output / "factorization_attempts"
+        attempts.mkdir(exist_ok=True)
+        report["planning_seconds"] = planning_seconds
+        report["sample_cache_read_seconds"] = sample_cache_read_seconds
+        (attempts / f"insufficient-{time.time_ns()}.json").write_text(json.dumps(report, indent=2) + "\n")
         raise
     factorization_finished = time.perf_counter()
     factorization_seconds = factorization_finished - started
@@ -2500,6 +2692,7 @@ def run_rsrs(
         "configuration": native_options,
         "diagnostics_configuration": {
             "error_probes": error_probes,
+            "error_batch_size": error_batch_size,
             "error_seed": error_seed,
             "gmres": gmres_configuration,
             "spectral": spectral_configuration,
@@ -2508,6 +2701,8 @@ def run_rsrs(
         },
         "execution": {
             "factorization_thread_policy": "fixed_blas_one",
+            "factorization_only": factorization_only,
+            "profile_memory": profile_memory,
             "calibration": {
                 "policy": "disabled_for_rsrs_factorization",
                 "applied": False,
@@ -2519,6 +2714,9 @@ def run_rsrs(
             "target_openmp_threads": target_openmp_threads,
             "target_numba_threads": target_numba_threads,
             "sample_handoff": sample_handoff_mode,
+            "checkpoint_frequency": checkpoint_frequency,
+            "factor_snapshot_format": factor_snapshot_format,
+            "apply_commit_policy": apply_commit_policy,
             "factor_snapshot": None
             if factor_snapshot_path is None
             else str(factor_snapshot_path),
@@ -2533,6 +2731,10 @@ def run_rsrs(
             "sample_handoff": sample_handoff_seconds,
             "sample_cleanup": sample_cleanup_seconds,
             "factorization_only": factorization_only_seconds,
+            "planning": planning_seconds,
+            "sample_cache_read": sample_cache_read_seconds,
+            "native_factorization_call": native_factorization_call_seconds,
+            "factor_snapshot_write": factor_snapshot_write_seconds,
         },
     }
     # Keep a compact rank summary in the combined report as well as the
@@ -2542,6 +2744,14 @@ def run_rsrs(
     # lets catalog/plot consumers inspect rank information without opening a
     # second file.
     rank_report = _rank_report(report)
+    failed_attempts = []
+    for path in sorted((output / "factorization_attempts").glob("insufficient-*.json")):
+        entry = json.loads(path.read_text())
+        failed_attempts.append({"path": str(path), **entry})
+    failed_seconds = sum(float(entry["factorization_seconds"]) for entry in failed_attempts)
+    report["failed_factorization_attempts"] = failed_attempts
+    report["timings_seconds"]["factorization_failed_attempts"] = failed_seconds
+    report["timings_seconds"]["factorization_including_failed_attempts"] = factorization_seconds + failed_seconds
     if rank_report is not None:
         report["rsrs"]["ranks"] = rank_report["summary"]
     _print_rsrs_runtime_statistics(report)
@@ -2566,6 +2776,14 @@ def run_rsrs(
 
 def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
                             catalog_path, *, operator=None, points=None, sampling_report=None, resume=False):
+    definition_execution = (case_definition or {}).get("execution", {})
+    factorization_only = (bool(definition_execution.get("factorization_only", False))
+                          if case_definition is not None
+                          else bool(report["execution"].get("factorization_only", False)))
+    report["execution"]["factorization_only"] = factorization_only
+    if factorization_only:
+        print("[experiment] factorisation benchmark complete; target assembly and diagnostics deferred", flush=True)
+        return RsrsRunResult(diagnostic_factors, report)
     from so_kernels import create_operator
 
     execution = report["execution"]
@@ -2576,13 +2794,21 @@ def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
     reported_sampling_operator_spec = report["sampling_operator"]
     assembly_accounting = report["assembly"]
     config = report["diagnostics_configuration"]
+    from .conditioning import condition_configuration
+    diagnostic_definition = (case_definition or {}).get("diagnostics", config)
+    condition_options = condition_configuration(diagnostic_definition.get("target_condition"))
+    config["target_condition"] = condition_options
     gmres_configuration = config["gmres"]
     spectral_options = config["spectral"]
     historical_options = config["historical_errors"]
     error_probes, error_seed = config["error_probes"], config["error_seed"]
     case_fingerprint = report["case_fingerprint"]
     stages = _StageFiles(output, case_fingerprint, resume) if case_fingerprint else None
-    if report["status"] == "complete":
+    condition_pending = (condition_options["enabled"] and
+                         (report.get("target_condition", {}).get("status") != "converged_estimate"
+                          or report.get("target_condition", {}).get("configuration") != condition_options))
+    condition_only = report["status"] == "complete" and condition_pending
+    if report["status"] == "complete" and not condition_pending:
         return RsrsRunResult(diagnostic_factors, report)
     target_openmp_limiter = None
     if target_openmp_threads is not None:
@@ -2636,6 +2862,56 @@ def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
         _write_report_files(output, report)
         if case_definition is not None and case_fingerprint and catalog_path is not None:
             update_catalog(catalog_path, case_definition, report)
+
+    def run_target_condition():
+        if not condition_options["enabled"]:
+            return
+        from .conditioning import estimate_condition
+        directory = output / "target_condition"
+        directory.mkdir(exist_ok=True)
+        identity = {"operator": report["operator"], "case_fingerprint": case_fingerprint}
+        identity_path = directory / "operator.json"
+        if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
+            raise ValueError("condition checkpoint operator differs from this case")
+        identity_path.write_text(json.dumps(identity, indent=2) + "\n")
+        dimension = int(report["dimension"])
+        target = LinearOperator((dimension, dimension), dtype=np.dtype(report["dtype"]),
+                                matvec=lambda x: _apply(operator, x),
+                                rmatvec=lambda x: _adjoint_apply(operator, x))
+        inverse = LinearOperator((dimension, dimension), dtype=np.dtype(report["dtype"]),
+                                 matvec=lambda x: diagnostic_factors.inverse_matvec(x),
+                                 rmatvec=lambda x: diagnostic_factors.adjoint_matvec(x, inverse=True))
+        print("[condition] estimating original target; RSRS is used only inside checked inverse solves", flush=True)
+        started = time.perf_counter()
+        options = {key: value for key, value in condition_options.items() if key not in ("enabled", "mode")}
+        try:
+            with threadpool_limits(limits=rsrs_apply_blas_threads, user_api="blas"):
+                result = estimate_condition(target, inverse, directory, **options)
+        except Exception:
+            result_path = directory / "condition_report.json"
+            report["target_condition"] = (json.loads(result_path.read_text()) if result_path.exists()
+                                           else {"status": "failed"})
+            persist_report()
+            raise
+        result["configuration"] = condition_options
+        report["target_condition"] = result
+        report["timings_seconds"]["target_condition"] = (
+            report["timings_seconds"].get("target_condition", 0.) + time.perf_counter()-started)
+        report.setdefault("timing_report", {})["target_condition"] = {
+            "seconds": report["timings_seconds"]["target_condition"],
+            "included_in_factorization": False, "included_in_break_even_setup": False,
+        }
+        if result["status"] == "converged_estimate":
+            report["errors"]["condition_target_estimate_2"] = result["condition_2_estimate"]
+        persist_report()
+
+    if condition_only:
+        try:
+            run_target_condition()
+        finally:
+            if target_openmp_limiter is not None:
+                target_openmp_limiter.restore_original_limits()
+        return RsrsRunResult(diagnostic_factors, report)
 
     if "gmres" not in report["completed_stages"]:
         gmres_options = dict(gmres_configuration)
@@ -2719,6 +2995,10 @@ def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
             )
             gmres_result["solve_comparison"] = comparison
             print(f"[gmres][comparison] {json.dumps(comparison)}", flush=True)
+        report["ram_break_even"] = build_ram_break_even(report)
+        for name in ("ram_sampling_and_factorization", "ram_samples_ready"):
+            print(f"[gmres][ram-comparison] scenario={name} "
+                  f"{json.dumps(report['ram_break_even'][name])}", flush=True)
         persist_report()
         print(
             f"[experiment] progressive report saved stage=gmres output={output}",
@@ -2747,12 +3027,14 @@ def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
         flush=True,
     )
     error_started = time.perf_counter()
+    diagnostic_options = case_definition.get("diagnostics", {}) if case_definition is not None else config
     errors, error_estimation = _errors(
         operator,
         diagnostic_factors,
         stages=stages,
         seed=error_seed,
         probes=error_probes,
+        batch_size=diagnostic_options.get("error_batch_size"),
         spectral_options=spectral_options,
         historical_options=historical_options,
     )
@@ -2794,8 +3076,11 @@ def _finish_factorized_case(diagnostic_factors, report, output, case_definition,
     )
     report["timing_report"] = timing_report
     persist_report()
-    if target_openmp_limiter is not None:
-        target_openmp_limiter.restore_original_limits()
+    try:
+        run_target_condition()
+    finally:
+        if target_openmp_limiter is not None:
+            target_openmp_limiter.restore_original_limits()
     return RsrsRunResult(diagnostic_factors, report)
 
 
@@ -2916,7 +3201,8 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
             snapshot = Path(saved["execution"]["factor_snapshot"])
             metadata = json.loads(snapshot.with_suffix(".meta.json").read_text())
             if (metadata["case_fingerprint"] != case_fingerprint or
-                    metadata["dimension"] != saved["dimension"]):
+                    metadata["dimension"] != saved["dimension"] or
+                    metadata.get("dtype", np.dtype(saved["dtype"]).str) != np.dtype(saved["dtype"]).str):
                 raise ValueError(f"incompatible factor snapshot metadata: {snapshot}")
             if metadata.get("sha256") and _file_digest(snapshot) != metadata["sha256"]:
                 raise ValueError(f"factor snapshot checksum mismatch: {snapshot}")
@@ -2959,9 +3245,13 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     gmres_options = dict(diagnostics.pop("gmres", {}))
     spectral_options = dict(diagnostics.pop("spectral", {}))
     historical_options = dict(diagnostics.pop("historical_errors", {}))
+    from .conditioning import condition_configuration
+    condition_configuration(diagnostics.pop("target_condition", None))
     timing_options = dict(diagnostics.pop("timing", {}))
+    validate_ram_costs(timing_options.get("ram_costs"))
     # These are top-level diagnostic controls retained for compatibility with
     # generated JSON cases and the command-line interface.
+    error_batch_size = diagnostics.pop("error_batch_size", None)
     error_probes = int(diagnostics.pop("error_probes", 30))
     error_seed = int(diagnostics.pop("error_seed", 1701))
     if diagnostics:
@@ -3040,6 +3330,12 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
     if max_samples is not None and max_samples < 1:
         raise ValueError("sampling.max_samples must be positive")
     sampling_symmetry = str(sampling.pop("symmetry", "auto"))
+    if sampling_symmetry == 'auto':
+        # The factorisation's declared algebra decides which sketches are
+        # required. A collocated point operator can be mathematically symmetric
+        # while the user deliberately runs the general two-sided algorithm.
+        sampling_native, _ = _native_rsrs_configuration(dict(definition.get('rsrs', {})))
+        sampling_symmetry = _sampling_symmetry_for_rsrs(sampling_symmetry, sampling_native['symmetry'])
     sampling_validation = str(sampling.pop("validation", "none"))
     sampling_validation_workers = sampling.pop("validation_workers", None)
     sampling_validation_batch_size = sampling.pop(
@@ -3204,6 +3500,7 @@ def run_case(case: Mapping[str, Any], *, operator_cache: OperatorCache | None = 
                 rsrs_configuration,
                 output=output,
                 error_probes=error_probes,
+                error_batch_size=error_batch_size,
                 error_seed=error_seed,
                 gmres_options=gmres_options,
                 operator_spec=operator_spec,

@@ -691,6 +691,17 @@ def f16(h=0.1):
     return __validate_closed_oriented_surface_grid(grid, "F16")
 
 
+def f16wt(h=0.1):
+    """F16 with restored tail; the historical f16 function remains unchanged.
+
+    This low-level shape API uses nominal Gmsh sizing. The suite's
+    generate-mesh command additionally enforces a longest-edge PPWL bound.
+    """
+    from rsrs_experiments.geometries import geometry_source
+    grid = __generate_grid_from_geo_string(geometry_source("f16wt", h))
+    return __validate_closed_oriented_surface_grid(grid, "F16 with tail")
+
+
 def ridged_horn_tem_antenna(h=0.1):
     stub = """
     // some lengths

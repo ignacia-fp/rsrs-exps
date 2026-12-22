@@ -24,6 +24,7 @@ from .cache import (
     TEST_GENERATOR_VERSION,
     SampleCache,
     assemble_cache,
+    normalize_test_distribution,
     read_cache_rows,
     write_cache_json,
     test_rows,
@@ -47,7 +48,7 @@ class ParallelSamplingConfig:
     test_distribution: str = "auto"
     sparse_inverse_density: int = 8
     generator_version: int = TEST_GENERATOR_VERSION
-    symmetry: Literal["auto", "symmetric", "nonsymmetric"] = "auto"
+    symmetry: Literal["auto", "symmetric", "hermitian", "nonsymmetric"] = "auto"
     warmup: bool = True
     resume: bool = True
     validation: ValidationMode = "none"
@@ -110,9 +111,11 @@ def _apply(operator: Any, vectors: np.ndarray) -> np.ndarray:
         with threadpool_limits(limits=_WORKER_BLAS_THREADS, user_api="blas"):
             with threadpool_limits(limits=_WORKER_OPENMP_THREADS, user_api="openmp"):
                 result = np.asarray(operator @ vectors)
-    if result.size != vectors.size:
-        raise RuntimeError(f"operator returned {result.size} entries, expected {vectors.size}")
-    return result.reshape(vectors.shape)
+    if result.shape == vectors.shape:
+        return result
+    if vectors.ndim == 2 and vectors.shape[1] == 1 and result.shape == (vectors.shape[0],):
+        return result[:, None]
+    raise ValueError(f"operator returned shape {result.shape}, expected {vectors.shape}")
 
 
 def _transpose(operator: Any) -> Any:
@@ -169,11 +172,11 @@ def _worker_init(operator_spec: Mapping[str, Any], root: str, environment: Mappi
 
 
 def _has_z(operator: Any, symmetry: str) -> bool:
-    if symmetry == "symmetric":
+    if symmetry in {"symmetric", "hermitian"}:
         return False
     if symmetry == "nonsymmetric":
         return True
-    return not bool(getattr(operator, "symmetric", False))
+    return not (getattr(operator, "symmetric", False) or getattr(operator, "hermitian", False))
 
 
 def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
@@ -185,6 +188,9 @@ def _sample_batch(task: Mapping[str, Any]) -> dict[str, Any]:
     if operator.shape != (dimension, dimension):
         raise ValueError(f"RSRS requires a square operator, got {operator.shape}")
     dtype = np.dtype(getattr(operator, "dtype", np.float64))
+    # Read compatibility with real legacy probes does not change the choice
+    # of probe distribution for newly sampled complex operators.
+    normalize_test_distribution(task["test_distribution"], dtype)
     has_z = _has_z(operator, str(task["symmetry"]))
     if row_start == 0 and hasattr(operator, "points"):
         points = np.asarray(operator.points, dtype=np.float64)
@@ -301,6 +307,15 @@ def _validate_batch(task: Mapping[str, Any]) -> dict[str, Any]:
             np.linalg.norm(z_sketch, axis=1), np.finfo(float).tiny
         )
         errors["z"] = float(z_row_errors.max())
+        # For independent column probes U,V, V.T @ (A @ U) equals
+        # (A.T @ V).T @ U. Reapplying a miswired adjoint alone cannot
+        # detect this error. The stored arrays already have probes in rows.
+        left = z_test @ y_sketch.T
+        right = z_sketch @ y_test.T
+        scale = max(np.linalg.norm(left), np.linalg.norm(right), np.finfo(float).tiny)
+        errors["transpose_pairing"] = float(np.linalg.norm(left - right) / scale)
+    if not all(np.isfinite(error) for error in errors.values()):
+        raise ValueError(f"nonfinite sample validation error in rows {row_start}..{row_stop}")
     result = {
         "row_start": row_start,
         "row_stop": row_stop,
@@ -624,9 +639,13 @@ def sample_operator(config: ParallelSamplingConfig) -> ParallelSamplingResult:
                     (float(item.get("max_error", float("inf"))) for item in results),
                     default=float("inf"),
                 )
-                if matching and results and worst_error <= config.validation_tolerance:
+                has_pairing = all(
+                    "z" not in item["errors"] or "transpose_pairing" in item["errors"]
+                    for item in results
+                )
+                if matching and results and has_pairing and worst_error <= config.validation_tolerance:
                     cached_validation = results
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
                 cached_validation = None
 
         if cached_validation is not None:

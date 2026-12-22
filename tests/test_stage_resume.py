@@ -27,10 +27,12 @@ def test_post_gmres_resume_without_raw_cache(tmp_path):
     stamp = (output / "solutions.h5").stat().st_mtime_ns
     cache.rename(tmp_path / "offline")
     case["resume"] = True
+    case["diagnostics"]["error_batch_size"] = 1
     with patch.object(runner, "_gmres_report", side_effect=AssertionError), patch.object(
             runner, "run_rsrs", side_effect=AssertionError):
         report = runner.run_case(case).report
     assert report["status"] == "complete"
+    assert report["error_estimation"]["error_batch_size"] == 1
     assert report["execution"]["factor_snapshot_restored"]
     assert report["gmres"] == saved["gmres"]
     assert report["timings_seconds"]["factorization"] == saved["timings_seconds"]["factorization"]
@@ -88,10 +90,17 @@ def test_one_column_target_limits_preserve_probes_and_adjoint(monkeypatch):
     np.testing.assert_allclose(runner._adjoint_apply(VectorOnly(), values), a.conj().T @ values)
 
 
-def test_resume_uses_smaller_workspace_at_native_level(tmp_path, capfd):
+@pytest.mark.parametrize('initial_format,resume_format', [
+    ('json', 'json'), ('segments', 'segments'),
+    ('json', 'segments'), ('segments', 'json')])
+def test_resume_uses_smaller_workspace_at_native_level(tmp_path, capfd, initial_format, resume_format):
     """Restart using only the files published at the penultimate level."""
     import h5py
+    import bempp_rsrs
     from rsrs_experiments import runner
+    if 'segments' in (initial_format, resume_format) and 'segments' not in getattr(
+            bempp_rsrs, 'factor_snapshot_formats', lambda: ['json'])():
+        pytest.skip('native build does not support segmented factors')
 
     cache = tmp_path / "samples"
     output = tmp_path / "case"
@@ -106,7 +115,7 @@ def test_resume_uses_smaller_workspace_at_native_level(tmp_path, capfd):
                      "sample_use": "level_budget"},
         "execution": {"checkpoint_directory": str(checkpoint), "working_directory": str(old_work),
                       "sample_handoff": "hdf5", "workspace_memory_bytes": 4 << 20,
-                      "workspace_block_columns": 32},
+                      "workspace_block_columns": 32, "factor_snapshot_format": initial_format},
         "diagnostics": {"error_probes": 2, "gmres": {"mode": "none"}},
     }
     baseline = runner.run_case(case)
@@ -127,6 +136,7 @@ def test_resume_uses_smaller_workspace_at_native_level(tmp_path, capfd):
         artifact.unlink()
     case["resume"] = True
     case["execution"].update(workspace_memory_bytes=64 << 10, workspace_block_columns=8,
+                             factor_snapshot_format=resume_format,
                              working_directory=str(tmp_path / "smaller-work"))
     result = runner.run_case(case)
     assert "resuming native RSRS from checkpoint" in capfd.readouterr().out

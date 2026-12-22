@@ -101,6 +101,21 @@ sides with different RSRS parameters, the first mode-`3` command remains
 unpreconditioned system is solved once. Set `SHARE_UNPRECONDITIONED=False` to
 disable this behaviour.
 
+## Error probe batches
+
+Set `diagnostics.error_batch_size` to the maximum number of RHS columns per
+diagnostic application. The defaults, `error_probes: 30` and `error_batch_size: 6`,
+process the Frobenius probes in five groups of six. Relative norms combine
+the squared contributions of every column. The seed, probe count and Krylov
+block size identify the same numerical experiment across batch widths.
+The default batch width is six. The process-wide `RSRS_DIAGNOSTIC_BATCH_SIZE`
+can impose a smaller limit.
+You can change the diagnostic batch size when resuming a case.
+
+The two seeded input probe matrices stay in memory. Operator and factor
+outputs are released after each batch. The small exact-dense check still
+stores full matrices for its SVD.
+
 ## Matrix-free spectral error report
 
 `diagnostics.spectral` controls iterative 2-norm estimates for operators that

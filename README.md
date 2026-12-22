@@ -144,6 +144,21 @@ Select `"execution": {"sample_handoff": "arrays"}` to force the latter, or
 out-of-core working-cache path. Build the RSRS Python extension with HDF5 support
 on the cluster using `BUILD_RSRS_HDF5=1 bash scripts/setup_local.sh`.
 
+The `rsrs.oversampling` setting accepts an additive row count such as `8`
+or the historical percentage as `{"legacy_percentage": 8}`. For a base
+budget `s`, the latter adds `8 * floor(s / 100)` rows, including zero when
+`s < 100`. For tolerance selection, `s` is the active target size plus its
+active near-field size including the target. Fixed-rank planning uses its
+rank-limited base and retains the historical rounding of additive padding to
+a multiple of five. The native JSON key is `sampling.oversampling`.
+
+Complex sampling defaults to independent unit-variance circular Gaussian Y
+and Z probes. For a general matrix the sampler applies the algebraic transpose
+to the Z probes. Sample validation also checks the bilinear transpose identity.
+The raw HDF5 cache uses bounded DOF chunks and separate real and imaginary
+datasets. Mutable checkpoints tile sample rows by the configured workspace
+column block width. Native numerical panels use column-major RLST storage.
+
 With HDF5 and `sampling.sample_use="level_budget"`, each case activates
 cached sketch rows as its level budget grows. Additional rows replay the
 completed ID and LU updates in batch order. The mutable workspace discards
@@ -263,3 +278,7 @@ sketches. A completed factorisation can skip the sample workspace entirely.
 Keep separate output directories when measuring alternative configurations from
 scratch. The `scripts/benchmark_biegrid_workspaces.py` driver does this for
 arrays, sketches, two fixed HDF5 cache sizes and an adaptive HDF5 cache.
+
+## Experimental native FMM backends
+
+[KiFMM/Tetraleaf experiment configuration](docs/TETRALEAF_BACKENDS.md) describes separate sampling/target backends, thread budgets, immutable raw caches, mutable per-level workspaces and the matched native validation tools. Tetraleaf is opt-in; it is independent of the similarly named RSRS planner option.

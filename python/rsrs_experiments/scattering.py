@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -70,7 +72,7 @@ def _bempp_context(definition: Mapping[str, Any]):
 
     spec = dict(definition["operator"])
     parameters = dict(spec["parameters"])
-    if spec["operator_type"] != "bempp_cl_helmholtz_combined":
+    if spec["operator_type"] not in {"bempp_cl_helmholtz_combined", "bempp_cl_helmholtz_combined_optimized"}:
         raise NotImplementedError("scattering postprocessing currently supports Bempp-cl Helmholtz combined")
     api = load_bempp_cl().api
     api.DEFAULT_PRECISION = parameters.get("precision", "double")
@@ -295,6 +297,58 @@ def _plot_field_maps(
     return outputs
 
 
+def _evaluate_potential_tiles(api, space, points, kappa, coefficients, tile_points, cache_directory=None):
+    """Bound dense potential assembly by observation points, reusing each tile for all RHS."""
+    if tile_points < 1:
+        raise ValueError("potential tile size must be positive")
+    functions = [api.GridFunction(space, coefficients=coefficients[:, j]) for j in range(coefficients.shape[1])]
+    shape = (len(points), len(functions))
+    completed = 0
+    progress = None
+    if cache_directory is None:
+        values = np.empty(shape, dtype=np.complex128)
+    else:
+        cache_directory = Path(cache_directory)
+        cache_directory.mkdir(parents=True, exist_ok=True)
+        signature = hashlib.sha256(b"negative-single-layer-coefficients-v1")
+        signature.update(np.asarray([kappa], dtype=np.float64).tobytes())
+        for data in (points, coefficients):
+            data = np.ascontiguousarray(data)
+            signature.update(str((data.shape, data.dtype.str)).encode())
+            signature.update(data.tobytes())
+        signature = signature.hexdigest()
+        progress = cache_directory / "progress.json"
+        data_path = cache_directory / "scattered.npy"
+        if progress.exists():
+            state = json.loads(progress.read_text())
+            if state["signature"] != signature:
+                raise ValueError("potential checkpoint does not match points, coefficients or wavenumber")
+            values = np.load(data_path, mmap_mode="r+")
+            completed = int(state["completed_points"])
+            if values.shape != shape or values.dtype != np.complex128 or not 0 <= completed <= len(points):
+                raise ValueError("invalid potential checkpoint shape or progress")
+        else:
+            values = np.lib.format.open_memmap(data_path, mode="w+", dtype=np.complex128, shape=shape)
+        print(f"[postprocess][potential] restored_points={completed}/{len(points)}", flush=True)
+    started = time.monotonic()
+    for first in range(completed, len(points), tile_points):
+        last = min(first + tile_points, len(points))
+        potential = api.operators.potential.helmholtz.single_layer(space, points[first:last].T, kappa)
+        for j, function in enumerate(functions):
+            values[first:last, j] = -np.asarray(potential * function).reshape(-1)
+        del potential
+        if progress is not None:
+            values.flush()
+            temporary = progress.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"signature": signature, "completed_points": last}) + "\n")
+            temporary.replace(progress)
+        if first == 0 or last == len(points) or (first // tile_points) % 16 == 0:
+            elapsed = time.monotonic() - started
+            eta = elapsed * (len(points) - last) / (last - completed)
+            print(f"[postprocess][potential] points={last}/{len(points)} rhs={len(functions)} elapsed={elapsed:.1f}s eta={eta:.1f}s", flush=True)
+    return values
+
+
 def postprocess_scattering(
     output: Path,
     *,
@@ -305,6 +359,8 @@ def postprocess_scattering(
     include_incident: bool = True,
     generate_rcs: bool = True,
     generate_field_planes: bool = True,
+    potential_tile_points: int = 64,
+    destination: Path | None = None,
 ) -> dict[str, Any]:
     """Create RCS CSV/figures and reusable plane-field VTU files."""
 
@@ -327,7 +383,16 @@ def postprocess_scattering(
     source_count = rcs_solutions["preconditioned"].shape[1]
     converged_solves = _require_converged_preconditioned(output, source_count)
     incident_directions = _directions(source_count)
-    root = output / "postprocessing"
+    root = Path(destination).expanduser().resolve() if destination is not None else output / "postprocessing"
+    root.mkdir(parents=True, exist_ok=True)
+    surface_data = {"normal": [np.asarray(grid.normals)]}
+    for name, values in solutions.items():
+        for j in range(values.shape[1]):
+            prefix = f"{name}_source_{j+1:03d}"
+            for suffix, data in (("real", values[:,j].real), ("imag", values[:,j].imag), ("magnitude", np.abs(values[:,j]))):
+                surface_data[f"{prefix}_{suffix}"] = [data]
+    meshio.write_points_cells(root / "surface.vtu", np.asarray(grid.vertices).T,
+                             [("triangle", np.asarray(grid.elements).T)], cell_data=surface_data)
     report = root / "postprocessing_report.json"
     if report.is_file():
         result = json.loads(report.read_text())
@@ -390,15 +455,17 @@ def postprocess_scattering(
             f"[postprocess][field] plane={plane} cut={fixed_axis}={cut_coordinate:.8g}",
             flush=True,
         )
-        potential = api.operators.potential.helmholtz.single_layer(space, points.T, kappa)
         point_data: dict[str, np.ndarray] = {}
         map_fields: dict[str, list[np.ndarray]] = {}
         for name, values in field_solutions.items():
             map_fields[name] = []
+            scattered = _evaluate_potential_tiles(
+                api, space, points, kappa, values, potential_tile_points,
+                root / "potential_checkpoints" / plane / name,
+            )
             for source in range(source_count):
                 # As above, GMRES returns coefficients for the weak-form
                 # operator; no projection-to-coefficient conversion is needed.
-                function = api.GridFunction(space, coefficients=values[:, source])
                 # The combined-field unknown is the exterior Neumann trace.
                 # With the convention used by the experiment RHS, the
                 # scattered single-layer potential enters the representation
@@ -409,7 +476,11 @@ def postprocess_scattering(
                 # This matches the historical F16 field exporter.  The sign
                 # is immaterial for scattered-field RCS magnitudes, but it is
                 # essential for the incident/scattered interference pattern.
-                field = -np.asarray(potential * function).reshape(-1)
+                field = scattered[:, source]
+                prefix = f"{name}_source_{source + 1:03d}"
+                point_data[f"{prefix}_scattered_real"] = field.real.copy()
+                point_data[f"{prefix}_scattered_imag"] = field.imag.copy()
+                point_data[f"{prefix}_scattered_magnitude"] = np.abs(field)
                 if include_incident:
                     field = field + np.exp(1j * kappa * (points @ incident_directions[source]))
                 map_fields[name].append(field)
@@ -423,6 +494,7 @@ def postprocess_scattering(
         plot_paths = _plot_field_maps(vtu.parent, plane, coordinates, plane_points, map_fields)
         result["field_planes"][plane] = {
             "vtu": str(vtu),
+            "potential_tile_points": potential_tile_points,
             "plots": plot_paths,
             "fixed_axis": fixed_axis,
             "cut_coordinate": cut_coordinate,
